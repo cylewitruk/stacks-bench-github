@@ -11,13 +11,12 @@ use sbgh_core::reporting::{ReportLifecycleState, SubmissionReportView, TaskRepor
 use sbgh_slack::{
     COMPLETED_REACTION, FAILED_REACTION, MessageIdentityStore, PublishUrgency, QUEUED_REACTION,
     RUNNING_REACTION, ReportingIdentity, RunPosition, SlackClient, SlackMessageTarget,
-    SlackProgress, SlackProgressView, SlackSnapshotPublisher, SlackStatus,
+    SlackProgress, SlackProgressView, SlackSnapshotPublisher, SlackStatus, SlackTable,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::artifact_store::ArtifactStore;
-use crate::comparison::{ComparisonUnavailable, MultiVariantComparison, VariantDelta, Verdict};
 use crate::job_source::{ProgressTarget, RunnableJob, RunnableJobStore};
 use crate::report::{
     CompletionReport, ReportSurface, parsed_run, short_pr_error, signed_db_url,
@@ -297,6 +296,7 @@ impl SlackReportSurface {
         status: SlackStatus,
         details: Vec<String>,
         links: Vec<(String, String)>,
+        tables: Vec<SlackTable>,
         reaction: &str,
     ) -> anyhow::Result<()> {
         self.session
@@ -305,6 +305,7 @@ impl SlackReportSurface {
                 view.phase = None;
                 view.progress = None;
                 view.details = details;
+                view.tables = tables;
                 view.links = links;
             })
             .await
@@ -498,6 +499,7 @@ impl ReportSurface for SlackReportSurface {
                         status,
                         block_validation_details(result),
                         Vec::new(),
+                        Vec::new(),
                         if result.is_valid() == Some(true) {
                             COMPLETED_REACTION
                         } else {
@@ -510,20 +512,32 @@ impl ReportSurface for SlackReportSurface {
             TaskReport::Benchmark(_) => {}
         }
 
-        let mut details = if let Some(comparison) = report.multi_variant_comparison {
-            comparison_details(comparison)
-        } else if self.job.requested_run_count > 1 {
-            self.repeat_details().await
-        } else {
-            parsed_run(self.store.as_ref(), report.summary)
-                .await
-                .map_or_else(
-                    || vec!["Run completed; parsed metrics unavailable".into()],
-                    |result| run_details(&result),
-                )
-        };
+        let comparison_tables = report.comparison_tables();
+        let mut details =
+            if self.job.requested_run_count > 1 { self.repeat_details().await } else { Vec::new() };
+        if let Some(result) = parsed_run(self.store.as_ref(), report.summary).await {
+            if !comparison_tables.is_empty() {
+                details.push("Individual run details (not aggregate means):".into());
+            }
+            details.extend(run_details(&result));
+        }
+        if let TaskReport::Benchmark(detail) = &report.snapshot.task {
+            if let Some(reason) = detail
+                .comparison
+                .as_ref()
+                .and_then(|s| s.unavailable_reason())
+            {
+                details.push(format!("Comparison unavailable: {reason}"));
+            }
+        }
+        if comparison_tables.len() > crate::comparison_table::MAX_TABLES {
+            details.push(format!(
+                "{} additional comparisons available in the authenticated report API",
+                comparison_tables.len() - crate::comparison_table::MAX_TABLES
+            ));
+        }
         if details.is_empty() {
-            details.push("Benchmark completed".into());
+            details.push("Benchmark completed; parsed metrics unavailable".into());
         }
 
         let mut links = Vec::new();
@@ -548,8 +562,14 @@ impl ReportSurface for SlackReportSurface {
         if let Some(url) = db_url {
             links.push(("Download profiler data".into(), url));
         }
-        self.terminal(SlackStatus::Completed, details, links, COMPLETED_REACTION)
-            .await
+        self.terminal(
+            SlackStatus::Completed,
+            details,
+            links,
+            crate::comparison_table::slack(&comparison_tables),
+            COMPLETED_REACTION,
+        )
+        .await
     }
 
     async fn failed(&self, snapshot: &SubmissionReportView, error: &str) -> anyhow::Result<()> {
@@ -562,7 +582,7 @@ impl ReportSurface for SlackReportSurface {
         {
             details.extend(self.repeat_details().await);
         }
-        self.terminal(SlackStatus::Failed, details, Vec::new(), FAILED_REACTION)
+        self.terminal(SlackStatus::Failed, details, Vec::new(), Vec::new(), FAILED_REACTION)
             .await
     }
 
@@ -574,6 +594,7 @@ impl ReportSurface for SlackReportSurface {
         self.terminal(
             SlackStatus::Cancelled,
             vec![short_pr_error(reason)],
+            Vec::new(),
             Vec::new(),
             FAILED_REACTION,
         )
@@ -593,27 +614,10 @@ fn human_phase(label: &PhaseLabel) -> String {
 }
 
 fn run_details(result: &crate::bench_summary::RunResult) -> Vec<String> {
-    let Some(data) = result.run_data() else {
-        return vec!["Run completed; parsed metrics unavailable".into()];
-    };
-    let mut details = Vec::new();
-    if let Some(blocks) = data
-        .measured_blocks
-        .or(data.blocks)
-    {
-        details.push(format!("Measured blocks: {blocks}"));
-    }
-    if let Some(summary) = data.summary.as_ref() {
-        if let (Some(execution), Some(commit)) =
-            (summary.execution_duration_us, summary.commit_duration_us)
-        {
-            details.push(format!("Execution+Commit: {}", format_us((execution + commit) as f64)));
-        }
-        if let Some(transactions) = summary.transactions {
-            details.push(format!("Transactions: {transactions}"));
-        }
-    }
-    details
+    crate::bench_summary::metric_rows(result)
+        .into_iter()
+        .map(|(label, value)| format!("{label}: {}", value.replace("**", "")))
+        .collect()
 }
 
 fn block_validation_details(
@@ -718,90 +722,6 @@ fn slack_safe_detail(value: &str, max_chars: usize) -> String {
     output
 }
 
-fn comparison_details(comparison: &MultiVariantComparison) -> Vec<String> {
-    let mut details = vec![format!(
-        "Baseline {}: {}/{} samples{}",
-        comparison
-            .baseline
-            .ref_display,
-        comparison
-            .baseline
-            .stats
-            .completed,
-        comparison
-            .baseline
-            .stats
-            .requested
-            .max(0),
-        comparison
-            .baseline
-            .stats
-            .combined_mean_us
-            .map(|value| format!(", {} mean", format_us(value)))
-            .unwrap_or_default()
-    )];
-    details.extend(
-        comparison
-            .variants
-            .iter()
-            .map(variant_detail),
-    );
-    details
-}
-
-fn variant_detail(delta: &VariantDelta) -> String {
-    let samples = format!(
-        "{}/{} samples",
-        delta.variant.stats.completed,
-        delta
-            .variant
-            .stats
-            .requested
-            .max(0)
-    );
-    let result = match delta.comparison {
-        Some(comparison) => {
-            let direction = if comparison.delta_pct > 0.05 {
-                "slower"
-            } else if comparison.delta_pct < -0.05 {
-                "faster"
-            } else {
-                "no change"
-            };
-            let confidence = match comparison.sigma {
-                Some(sigma) if sigma.is_finite() => {
-                    format!(", {} ({sigma:.1}σ)", verdict(comparison.verdict))
-                }
-                Some(_) => format!(", {} (∞σ)", verdict(comparison.verdict)),
-                None => format!(", {}", verdict(comparison.verdict)),
-            };
-            format!("{:+.2}% {direction}{confidence}", comparison.delta_pct)
-        }
-        None => unavailable(delta.unavailable).into(),
-    };
-    format!("{}: {samples}, {result}", delta.variant.ref_display)
-}
-
-fn verdict(verdict: Verdict) -> &'static str {
-    match verdict {
-        Verdict::Strong => "strong",
-        Verdict::Moderate => "moderate",
-        Verdict::Weak => "weak",
-        Verdict::Inconclusive => "inconclusive",
-        Verdict::Provisional => "provisional",
-    }
-}
-
-fn unavailable(reason: Option<ComparisonUnavailable>) -> &'static str {
-    match reason {
-        Some(ComparisonUnavailable::MissingBaselineMetric) => "missing baseline metrics",
-        Some(ComparisonUnavailable::MissingVariantMetric) => "missing metrics",
-        Some(ComparisonUnavailable::IncomparableWorkload) => "incomparable workload",
-        Some(ComparisonUnavailable::DegenerateBaseline) => "invalid baseline",
-        None => "comparison unavailable",
-    }
-}
-
 fn format_us(value: f64) -> String {
     format!("{value:.0} µs")
 }
@@ -809,7 +729,6 @@ fn format_us(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::comparison::{Comparison, ComparisonVariant, VariantRunStats};
 
     #[test]
     fn registry_reaps_only_inactive_stale_submissions() {
@@ -849,54 +768,6 @@ mod tests {
         );
         assert!(registry.is_empty());
     }
-
-    fn variant(name: &str, completed: usize, mean: f64) -> ComparisonVariant {
-        ComparisonVariant {
-            task_spec_id: Uuid::new_v4(),
-            spec_index: 0,
-            ref_display: name.into(),
-            commit: None,
-            baseline_calibration_id: None,
-            stats: VariantRunStats {
-                requested: 3,
-                completed,
-                combined_mean_us: Some(mean),
-                combined_min_us: Some(mean as i64),
-                combined_max_us: Some(mean as i64),
-                combined_stddev_us: Some(0.0),
-                combined_cv_pct: Some(0.0),
-                workload: None,
-                workload_consistent: true,
-            },
-        }
-    }
-
-    #[test]
-    fn compact_comparison_details_preserve_samples_delta_and_verdict() {
-        let comparison = MultiVariantComparison {
-            baseline: variant("main", 3, 1_000.0),
-            variants: vec![VariantDelta {
-                variant: variant("candidate", 2, 1_125.0),
-                comparison: Some(Comparison {
-                    base_combined_us: 1_000,
-                    pr_combined_us: 1_125,
-                    delta_pct: 12.5,
-                    sigma: Some(3.2),
-                    verdict: Verdict::Strong,
-                }),
-                unavailable: None,
-            }],
-        };
-
-        assert_eq!(
-            comparison_details(&comparison),
-            vec![
-                "Baseline main: 3/3 samples, 1000 µs mean",
-                "candidate: 2/3 samples, +12.50% slower, strong (3.2σ)",
-            ]
-        );
-    }
-
     #[test]
     fn validation_details_bound_and_escape_block_identity() {
         let result = sbgh_core::reporting::BlockValidationReportView {

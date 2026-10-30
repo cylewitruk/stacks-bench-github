@@ -32,6 +32,9 @@ where
     E: std::error::Error + Send + Sync + 'static,
 {
     fn github(self) -> GitHubResult<T> {
-        self.map_err(|error| GitHubError::Other(anyhow::Error::new(error)))
+        self.map_err(|error| match anyhow::Error::new(error).downcast::<octocrab::Error>() {
+            Ok(error) => error.into(),
+            Err(error) => GitHubError::Other(error),
+        })
     }
 }

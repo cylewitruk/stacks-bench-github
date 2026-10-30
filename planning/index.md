@@ -112,7 +112,7 @@ Decision 0006 is accepted; Decision 0007 remains draft.
 | `0085-distributed-block-validation-orchestration` | Distributed block-validation orchestration | `planned` | [iterations/v36-distributed-block-validation.md](iterations/v36-distributed-block-validation.md) |
 | `0086-community-worker-validation-trust` | Community worker validation trust | `planned` | [iterations/v37-community-worker-validation-trust.md](iterations/v37-community-worker-validation-trust.md) |
 | `0087-general-resource-lane-topology` | General resource-lane topology | `backlog` | [backlog.md](backlog.md) |
-| `0088-benchmark-comparison-values` | Benchmark comparison values and timing breakdown | `backlog` | [backlog.md](backlog.md) |
+| `0088-benchmark-comparison-values` | Benchmark comparison values and timing breakdown | `shipped` | [archive/completed/0088-benchmark-comparison-values.md](archive/completed/0088-benchmark-comparison-values.md) |
 | `0089-replay-resource-metrics` | Replay-scoped resource metrics and comparisons | `backlog` | [backlog.md](backlog.md) |
 
 ## Iterations
@@ -157,6 +157,7 @@ Decision 0006 is accepted; Decision 0007 remains draft.
 | `v35-seamless-fleet-lifecycle` | Seamless fleet lifecycle and rolling maintenance | `in_progress` | [iterations/v35-seamless-fleet-lifecycle.md](iterations/v35-seamless-fleet-lifecycle.md) |
 | `v36-distributed-block-validation` | Distributed block validation | `planned` | [iterations/v36-distributed-block-validation.md](iterations/v36-distributed-block-validation.md) |
 | `v37-community-worker-validation-trust` | Community worker validation trust | `planned` | [iterations/v37-community-worker-validation-trust.md](iterations/v37-community-worker-validation-trust.md) |
+| `v38-benchmark-comparison-values` | Benchmark comparison values | `shipped` | [archive/completed/0088-benchmark-comparison-values.md](archive/completed/0088-benchmark-comparison-values.md) |
 
 ## Decisions
 

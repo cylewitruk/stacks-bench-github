@@ -27,6 +27,7 @@ pub use connector::{
 pub use error::{Result, SlackError};
 pub use snapshot::{
     MessageIdentityStore, PublishUrgency, ReportingIdentity, RunPosition, SlackMessageTarget,
-    SlackProgress, SlackProgressView, SlackSnapshotPublisher, SlackStatus, render_snapshot,
+    SlackProgress, SlackProgressView, SlackSnapshotPublisher, SlackStatus, SlackTable,
+    render_snapshot,
 };
 pub use socket::{SlackSocketConfig, SocketRunOptions, mention_from_callback, run};

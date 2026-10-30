@@ -9,13 +9,14 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, header};
 use axum::response::Response;
 use sbgh_api::{
-    BenchmarkReportDetail, BlockValidationReportDetail, BlockValidationSelectionDetail,
-    BlockValidationSelectionRequest, BuildOnlyReportDetail, EnqueueBlockValidationRequest,
-    EnqueueJobResponse, InvalidBlockDetail, JobArtifactView, JobView,
-    ObservedValidationIndexDetail, ReportArtifactView, ReportForensicsView, ReportIdentityView,
-    ReportLifecycleView, ReportRange, SubmissionReportView, TaskReportView,
-    ValidationEpochSegmentDetail,
+    BenchmarkComparisonSide, BenchmarkComparisonTable, BenchmarkReportDetail, BenchmarkTimingRow,
+    BlockValidationReportDetail, BlockValidationSelectionDetail, BlockValidationSelectionRequest,
+    BuildOnlyReportDetail, EnqueueBlockValidationRequest, EnqueueJobResponse, InvalidBlockDetail,
+    JobArtifactView, JobView, ObservedValidationIndexDetail, ReportArtifactView,
+    ReportForensicsView, ReportIdentityView, ReportLifecycleView, ReportRange,
+    SubmissionReportView, TaskReportView, ValidationEpochSegmentDetail,
 };
+use sbgh_core::benchmark_report::BenchmarkComparisonSide as ComparisonSide;
 use sbgh_core::models::{BuildTarget, GitRefKind, Job, JobIntent, JobSource, TaskKind};
 use sbgh_core::submission::{
     ProducerKey, ResolvedTaskSource, SchedulingConstraints, SubmissionActor, SubmissionDisposition,
@@ -229,83 +230,125 @@ pub fn report_view(report: sbgh_core::reporting::SubmissionReportView) -> Submis
         total_jobs,
         failure,
     } = lifecycle;
-    let task = match task {
-        TaskReport::Benchmark(detail) => TaskReportView::Benchmark(BenchmarkReportDetail {
-            requested_runs: detail.requested_runs,
-            completed_runs: detail.completed_runs,
-        }),
-        TaskReport::BuildOnly(detail) => TaskReportView::BuildOnly(BuildOnlyReportDetail {
-            cache_outcome: detail.cache_outcome,
-        }),
-        TaskReport::BlockValidation(detail) => {
-            TaskReportView::BlockValidation(BlockValidationReportDetail {
-                requested: detail
-                    .requested
-                    .map(|selection| match selection {
-                        sbgh_core::reporting::BlockValidationSelectionReport::Recent {
-                            block_count,
-                        } => BlockValidationSelectionDetail::Recent { block_count },
-                        sbgh_core::reporting::BlockValidationSelectionReport::Full => {
-                            BlockValidationSelectionDetail::Full
-                        }
-                        sbgh_core::reporting::BlockValidationSelectionReport::Range { range } => {
-                            BlockValidationSelectionDetail::Range {
+    let task =
+        match task {
+            TaskReport::Benchmark(detail) => {
+                TaskReportView::Benchmark(BenchmarkReportDetail {
+                    requested_runs: detail.requested_runs,
+                    completed_runs: detail.completed_runs,
+                    comparison: detail
+                        .comparison
+                        .map(|snapshot| {
+                            match snapshot {
+                sbgh_core::benchmark_report::BenchmarkComparisonSnapshot::Tables { tables } =>
+                    sbgh_api::BenchmarkComparisonSnapshot::Tables { tables: tables.into_iter()
+                .map(|table| BenchmarkComparisonTable {
+                    baseline: comparison_side(table.baseline),
+                    candidate: comparison_side(table.candidate),
+                    headline: table.headline,
+                    provenance: table
+                        .provenance
+                        .map(|p| sbgh_api::BenchmarkComparisonProvenance {
+                            baseline_repository: p.baseline_repository,
+                            baseline_committed_at: p.baseline_committed_at,
+                            selection: p.selection,
+                            comparison_repository: p.comparison_repository,
+                            candidate_owner: p.candidate_owner,
+                        }),
+                    rows: table
+                        .rows
+                        .into_iter()
+                        .map(|row| BenchmarkTimingRow {
+                            label: row.label,
+                            baseline_us: row.baseline_us,
+                            candidate_us: row.candidate_us,
+                            delta_us: row.delta_us,
+                            delta_pct: row.delta_pct,
+                            unavailable: row.unavailable,
+                        })
+                        .collect(),
+                })
+                .collect() },
+                sbgh_core::benchmark_report::BenchmarkComparisonSnapshot::Unavailable { reason } =>
+                    sbgh_api::BenchmarkComparisonSnapshot::Unavailable { reason },
+                sbgh_core::benchmark_report::BenchmarkComparisonSnapshot::NotApplicable =>
+                    sbgh_api::BenchmarkComparisonSnapshot::NotApplicable,
+            }
+                        }),
+                })
+            }
+            TaskReport::BuildOnly(detail) => TaskReportView::BuildOnly(BuildOnlyReportDetail {
+                cache_outcome: detail.cache_outcome,
+            }),
+            TaskReport::BlockValidation(detail) => {
+                TaskReportView::BlockValidation(BlockValidationReportDetail {
+                    requested: detail
+                        .requested
+                        .map(|selection| match selection {
+                            sbgh_core::reporting::BlockValidationSelectionReport::Recent {
+                                block_count,
+                            } => BlockValidationSelectionDetail::Recent { block_count },
+                            sbgh_core::reporting::BlockValidationSelectionReport::Full => {
+                                BlockValidationSelectionDetail::Full
+                            }
+                            sbgh_core::reporting::BlockValidationSelectionReport::Range {
+                                range,
+                            } => BlockValidationSelectionDetail::Range {
                                 range: ReportRange {
                                     start: range.start,
                                     end: range.end,
                                 },
-                            }
-                        }
-                    }),
-                observed: detail
-                    .observed
-                    .map(|observed| ObservedValidationIndexDetail {
-                        pre_nakamoto_count: observed.pre_nakamoto_count,
-                        nakamoto_count: observed.nakamoto_count,
-                    }),
-                resolved_range: detail
-                    .resolved_range
-                    .map(|range| ReportRange {
-                        start: range.start,
-                        end: range.end,
-                    }),
-                segments: detail
-                    .segments
-                    .into_iter()
-                    .map(|segment| ValidationEpochSegmentDetail {
-                        epoch: enum_str(&segment.epoch),
-                        global_range: ReportRange {
-                            start: segment.global_range.start,
-                            end: segment.global_range.end,
-                        },
-                        local_range: ReportRange {
-                            start: segment.local_range.start,
-                            end: segment.local_range.end,
-                        },
-                    })
-                    .collect(),
-                shard_count: detail.shard_count,
-                max_concurrency: detail.max_concurrency,
-                verdict: detail
-                    .verdict
-                    .map(|verdict| match verdict {
-                        BlockValidationVerdict::Valid => "valid".into(),
-                        BlockValidationVerdict::Invalid => "invalid".into(),
-                    }),
-                checked_blocks: detail.checked_blocks,
-                chainstate_origin: detail.chainstate_origin,
-                invalid_blocks: detail
-                    .invalid_blocks
-                    .into_iter()
-                    .map(|invalid| InvalidBlockDetail {
-                        shard: invalid.shard,
-                        block: invalid.block,
-                        reason: invalid.reason,
-                    })
-                    .collect(),
-            })
-        }
-    };
+                            },
+                        }),
+                    observed: detail
+                        .observed
+                        .map(|observed| ObservedValidationIndexDetail {
+                            pre_nakamoto_count: observed.pre_nakamoto_count,
+                            nakamoto_count: observed.nakamoto_count,
+                        }),
+                    resolved_range: detail
+                        .resolved_range
+                        .map(|range| ReportRange {
+                            start: range.start,
+                            end: range.end,
+                        }),
+                    segments: detail
+                        .segments
+                        .into_iter()
+                        .map(|segment| ValidationEpochSegmentDetail {
+                            epoch: enum_str(&segment.epoch),
+                            global_range: ReportRange {
+                                start: segment.global_range.start,
+                                end: segment.global_range.end,
+                            },
+                            local_range: ReportRange {
+                                start: segment.local_range.start,
+                                end: segment.local_range.end,
+                            },
+                        })
+                        .collect(),
+                    shard_count: detail.shard_count,
+                    max_concurrency: detail.max_concurrency,
+                    verdict: detail
+                        .verdict
+                        .map(|verdict| match verdict {
+                            BlockValidationVerdict::Valid => "valid".into(),
+                            BlockValidationVerdict::Invalid => "invalid".into(),
+                        }),
+                    checked_blocks: detail.checked_blocks,
+                    chainstate_origin: detail.chainstate_origin,
+                    invalid_blocks: detail
+                        .invalid_blocks
+                        .into_iter()
+                        .map(|invalid| InvalidBlockDetail {
+                            shard: invalid.shard,
+                            block: invalid.block,
+                            reason: invalid.reason,
+                        })
+                        .collect(),
+                })
+            }
+        };
     SubmissionReportView {
         identity: ReportIdentityView {
             submission_id: submission_id.to_string(),
@@ -427,4 +470,74 @@ pub async fn enqueue_block_validation(
             .map(|id| id.to_string())
             .collect(),
     }))
+}
+
+/// Map durable comparison identity and sampling context to the wire view.
+fn comparison_side(side: ComparisonSide) -> BenchmarkComparisonSide {
+    BenchmarkComparisonSide {
+        reference: side.reference,
+        commit: side.commit,
+        samples: side.samples,
+        requested: side.requested,
+        measured_entries: side.measured_entries,
+        combined_stddev_us: side.combined_stddev_us,
+    }
+}
+
+#[cfg(test)]
+mod comparison_tests {
+    use super::*;
+    use sbgh_core::reporting::{
+        BenchmarkReportView, ReportIdentity, ReportLifecycle, ReportLifecycleState, TaskReport,
+    };
+    use uuid::Uuid;
+
+    /// API serialization preserves the exact numbers consumed by both providers.
+    #[test]
+    fn comparison_report_api_preserves_values_and_sampling_context() {
+        let table = crate::comparison_table::test_table();
+        let report = sbgh_core::reporting::SubmissionReportView {
+            identity: ReportIdentity {
+                submission_id: Uuid::new_v4(),
+                current_job_id: None,
+                current_attempt_id: None,
+                task_kind: TaskKind::Benchmark,
+                source: JobSource::Cli,
+                repository: "o/r".into(),
+                commit: "a".repeat(40),
+            },
+            lifecycle: ReportLifecycle {
+                state: ReportLifecycleState::Completed,
+                phase: None,
+                completed_jobs: 4,
+                total_jobs: 4,
+                failure: None,
+            },
+            task: TaskReport::Benchmark(BenchmarkReportView {
+                requested_runs: 4,
+                completed_runs: 4,
+                comparison: Some(
+                    sbgh_core::benchmark_report::BenchmarkComparisonSnapshot::Tables {
+                        tables: vec![table.clone()],
+                    },
+                ),
+            }),
+            artifacts: Vec::new(),
+            forensics: None,
+        };
+        let wire = report_view(report);
+        let serialized = serde_json::to_value(&wire).unwrap();
+        assert_eq!(
+            serialized["task"]["detail"]["comparison"]["tables"][0],
+            serde_json::to_value(table).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_value::<SubmissionReportView>(serialized.clone()).unwrap(),
+            wire
+        );
+        let mut unknown = serialized;
+        unknown["task"]["detail"]["comparison"]["tables"][0]["baseline"]["unexpected"] =
+            true.into();
+        assert!(serde_json::from_value::<SubmissionReportView>(unknown).is_err());
+    }
 }

@@ -26,6 +26,7 @@ chrono.workspace = true
 percent-encoding.workspace = true
 
 [dev-dependencies]
+rustls.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tempfile = "3"
 # Enable the feature-gated fake for this crate's integration tests only.

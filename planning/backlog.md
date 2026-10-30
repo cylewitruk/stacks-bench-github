@@ -194,50 +194,6 @@ parallel variants, automatic ref discovery, or cross-worker comparison-group
 recovery. Slack benchmark intake remains natural-language/LLM-only; typed
 HTTP/CLI and exact GitHub triggers remain provider-free.
 
-### 0088 — Benchmark Comparison Values and Timing Breakdown
-
-- **id:** `0088-benchmark-comparison-values`
-- **status:** `backlog`
-- **priority:** `medium`
-- **depends_on:** `0066-task-aware-reporting`
-- **relates_to:** `0028-results-summary-restructure`,
-  `0039-multi-variant-benchmark-comparisons`
-- **source:** user-requested benchmark reporting improvements (2026-10-30)
-
-**Problem:** Comparison reports emphasize percentage change without consistently
-showing baseline and candidate values together. Existing persisted setup,
-execution and commit timings can explain where a change occurred, but comparison
-aggregation primarily exposes execution + commit.
-
-**Scope:** Extend the existing comparison tables with baseline → candidate
-values, absolute differences and percentage changes. Keep execution + commit as
-the headline; show setup, execution and commit separately, with totals and
-clearly labeled per-measured-entry averages where meaningful. Cover PR baseline
-comparisons and multi-variant submissions through shared comparison data and
-consistent GitHub/Slack rendering. Reuse formatting from `0028` when available;
-its wider layout redesign and `0039` host qualification are not prerequisites.
-
-**Acceptance:**
-
-- Both providers show baseline/candidate refs and commits, units, values and
-  signed deltas for comparable timings; a fixture such as 100 s → 92 s renders
-  −8 s and −8%, with the same result in the report API.
-- Repeated runs compare like-for-like aggregates on both sides and expose
-  completed/requested clean repetitions and variability. Per-entry averages
-  identify their denominator and do not conflate entries with blocks or
-  independent repetitions.
-- Missing/partial metrics, zero baselines and incompatible workloads remain
-  explicit; unavailable values never become zero or a misleading percentage.
-  Existing comparability and confidence checks remain intact; component timing
-  deltas do not inherit an unsupported confidence claim from the headline.
-- Aggregation and provider-rendering tests cover single and multiple candidates,
-  repeated runs, missing data and unit/sign consistency. Reports remain bounded
-  and reconstruct consistently from durable state after daemon restart.
-
-**Deferred / non-goals:** New resource instrumentation belongs to `0089`.
-No portal, per-block/per-transaction drilldown (`0029`), automatic reruns, or
-change to benchmark scheduling or baseline selection.
-
 ### 0089 — Replay-Scoped Resource Metrics and Comparisons
 
 - **id:** `0089-replay-resource-metrics`

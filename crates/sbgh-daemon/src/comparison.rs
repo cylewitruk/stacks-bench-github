@@ -13,6 +13,9 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
+use sbgh_core::benchmark_report::{
+    BenchmarkComparisonSide, BenchmarkComparisonTable, BenchmarkTimingRow,
+};
 use sbgh_core::db::{BaselineSelection, BenchmarkRunMetric};
 use sbgh_core::models::{JobMetric, SubmissionSpec};
 use uuid::Uuid;
@@ -54,56 +57,18 @@ impl Comparison {
     }
 }
 
-/// Compare a PR run's metric against a baseline's, on the combined
-/// Execution+Commit budget. `noise_cv_pct` is the measured per-run coefficient
-/// of variation **as a percent** (e.g. `0.37`); `None`/non-positive yields a
-/// [`Verdict::Provisional`] (delta without a sigma).
-///
-/// Returns `None` (incomparable) when the two runs measured a different
-/// workload — a defensive guard on `measured_blocks`/`warmup_blocks`, since the
-/// caller already filtered by `workload_key` — or when the baseline's combined
-/// total is non-positive (a degenerate metric we can't take a ratio of).
-pub fn compare(pr: &JobMetric, base: &JobMetric, noise_cv_pct: Option<f64>) -> Option<Comparison> {
-    // Belt-and-suspenders: the baseline lookup already matched on `workload_key`,
-    // but a delta is only meaningful over the same measured blocks.
-    if pr.measured_blocks != base.measured_blocks || pr.warmup_blocks != base.warmup_blocks {
-        return None;
-    }
-
-    let base_combined = Comparison::combined(base);
-    let pr_combined = Comparison::combined(pr);
-    if base_combined <= 0 {
-        return None;
-    }
-
-    let delta_pct = (pr_combined - base_combined) as f64 / base_combined as f64 * 100.0;
-
-    let (sigma, verdict) = match noise_cv_pct {
-        Some(cv) if cv > 0.0 => {
-            // The difference of two independent single runs has √2× the
-            // relative noise of one run, so 1σ on the delta is √2·CV.
-            let sigma_diff = std::f64::consts::SQRT_2 * cv;
-            let z = delta_pct.abs() / sigma_diff;
-            (Some(z), verdict_for(z))
-        }
-        _ => (None, Verdict::Provisional),
-    };
-
-    Some(Comparison {
-        base_combined_us: base_combined,
-        pr_combined_us: pr_combined,
-        delta_pct,
-        sigma,
-        verdict,
-    })
-}
-
 /// Per-variant run aggregate used by multi-variant comparisons.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VariantRunStats {
     pub requested: i32,
     pub completed: usize,
     pub combined_mean_us: Option<f64>,
+    /// Mean setup total across runs with promoted metrics.
+    pub setup_mean_us: Option<f64>,
+    /// Mean execution total across runs with promoted metrics.
+    pub execution_mean_us: Option<f64>,
+    /// Mean commit total across runs with promoted metrics.
+    pub commit_mean_us: Option<f64>,
     pub combined_min_us: Option<i64>,
     pub combined_max_us: Option<i64>,
     pub combined_stddev_us: Option<f64>,
@@ -226,6 +191,9 @@ impl VariantRunStats {
         Self {
             requested,
             completed: runs.len(),
+            setup_mean_us: mean_metric(runs, |m| m.setup_duration_us),
+            execution_mean_us: mean_metric(runs, |m| m.execution_duration_us),
+            commit_mean_us: mean_metric(runs, |m| m.commit_duration_us),
             combined_mean_us: aggregate
                 .as_ref()
                 .map(|stats| stats.mean_us),
@@ -290,7 +258,8 @@ fn aggregate_values(values: &[i64]) -> Option<AggregateStats> {
     })
 }
 
-fn compare_variant(
+/// Compare aggregate headline timings using their observed noise.
+pub fn compare_variant(
     baseline: &VariantRunStats,
     variant: &VariantRunStats,
     noise_cv_pct: Option<f64>,
@@ -370,7 +339,9 @@ fn comparison_confidence(
 /// `bench_summary`.
 #[derive(Debug, Clone)]
 pub struct BaselineComparison {
-    pub comparison: Comparison,
+    pub comparison: Option<Comparison>,
+    /// Shared numeric table captured with this baseline selection.
+    pub table: BenchmarkComparisonTable,
     /// Baseline repo `owner/name` — may differ from the PR's (fork PR vs.
     /// upstream baseline); used for the commit link.
     pub baseline_repo: String,
@@ -383,6 +354,183 @@ pub struct BaselineComparison {
     pub base_repo: String,
     pub head_owner: String,
     pub head_ref: String,
+}
+
+/// Mean of a persisted timing column, rejecting invalid negative values.
+fn mean_metric(runs: &[BenchmarkRunMetric], value: impl Fn(&JobMetric) -> i64) -> Option<f64> {
+    if runs.is_empty()
+        || runs
+            .iter()
+            .any(|run| value(&run.metric) < 0)
+    {
+        return None;
+    }
+    Some(
+        runs.iter()
+            .map(|run| value(&run.metric) as f64)
+            .sum::<f64>()
+            / runs.len() as f64,
+    )
+}
+
+impl MultiVariantComparison {
+    /// Build one numeric table per candidate without provider-specific markup.
+    pub fn tables(&self) -> Vec<BenchmarkComparisonTable> {
+        self.variants
+            .iter()
+            .map(|delta| {
+                comparison_table(
+                    side(
+                        &self.baseline.ref_display,
+                        self.baseline.commit.clone(),
+                        &self.baseline.stats,
+                    ),
+                    side(
+                        &delta.variant.ref_display,
+                        delta.variant.commit.clone(),
+                        &delta.variant.stats,
+                    ),
+                    &self.baseline.stats,
+                    &delta.variant.stats,
+                    delta.comparison,
+                )
+            })
+            .collect()
+    }
+}
+
+/// Build a PR table using the selected baseline and all promoted candidate runs.
+pub fn baseline_table(
+    baseline: (&str, &str, &VariantRunStats),
+    candidate: (&str, &str, &VariantRunStats),
+    comparison: Option<Comparison>,
+) -> BenchmarkComparisonTable {
+    comparison_table(
+        side(baseline.0, Some(baseline.1.into()), baseline.2),
+        side(candidate.0, Some(candidate.1.into()), candidate.2),
+        baseline.2,
+        candidate.2,
+        comparison,
+    )
+}
+
+/// Capture sampling metadata without manufacturing single-run variability.
+fn side(
+    reference: &str,
+    commit: Option<String>,
+    stats: &VariantRunStats,
+) -> BenchmarkComparisonSide {
+    BenchmarkComparisonSide {
+        reference: reference.into(),
+        commit,
+        samples: stats.completed,
+        requested: stats.requested.max(0) as usize,
+        measured_entries: stats
+            .workload
+            .filter(|_| stats.workload_consistent)
+            .and_then(|workload| u64::try_from(workload.measured_blocks).ok())
+            .filter(|count| *count > 0),
+        combined_stddev_us: (stats.completed > 1)
+            .then_some(stats.combined_stddev_us)
+            .flatten(),
+    }
+}
+
+/// Compare phase means only when both aggregates describe the same workload.
+fn comparison_table(
+    baseline: BenchmarkComparisonSide,
+    candidate: BenchmarkComparisonSide,
+    base: &VariantRunStats,
+    new: &VariantRunStats,
+    comparison: Option<Comparison>,
+) -> BenchmarkComparisonTable {
+    let compatible = base.workload_consistent
+        && new.workload_consistent
+        && base.workload.is_some()
+        && base.workload == new.workload;
+    let denominator = baseline
+        .measured_entries
+        .filter(|_| compatible)
+        .map(|n| n as f64);
+    let mut rows = Vec::new();
+    for (label, before, after) in [
+        ("Execution + commit", base.combined_mean_us, new.combined_mean_us),
+        ("Setup", base.setup_mean_us, new.setup_mean_us),
+        ("Execution", base.execution_mean_us, new.execution_mean_us),
+        ("Commit", base.commit_mean_us, new.commit_mean_us),
+        (
+            "Execution + commit / entry",
+            base.combined_mean_us
+                .zip(denominator)
+                .map(|(v, n)| v / n),
+            new.combined_mean_us
+                .zip(denominator)
+                .map(|(v, n)| v / n),
+        ),
+    ] {
+        let unavailable = if before.is_none() || after.is_none() {
+            Some("missing metrics or denominator".into())
+        } else if !compatible {
+            Some("incomparable workload".into())
+        } else if before == Some(0.0) {
+            Some("zero baseline; percentage unavailable".into())
+        } else {
+            None
+        };
+        let delta = before
+            .zip(after)
+            .filter(|_| compatible)
+            .map(|(b, n)| n - b);
+        rows.push(BenchmarkTimingRow {
+            label: label.into(),
+            baseline_us: before,
+            candidate_us: after,
+            delta_us: delta,
+            delta_pct: delta
+                .zip(before)
+                .filter(|(_, b)| *b > 0.0)
+                .map(|(d, b)| d / b * 100.0),
+            unavailable,
+        });
+    }
+    let headline = match comparison {
+        Some(c) => {
+            let verdict = match c.verdict {
+                Verdict::Strong => "strong",
+                Verdict::Moderate => "moderate",
+                Verdict::Weak => "weak",
+                Verdict::Inconclusive => "inconclusive",
+                Verdict::Provisional => "provisional",
+            };
+            let direction = if c.delta_pct > 0.05 {
+                "↑ slower"
+            } else if c.delta_pct < -0.05 {
+                "↓ faster"
+            } else {
+                "≈ no change"
+            };
+            let confidence = c
+                .sigma
+                .map(|z| format!("≈{z:.1}σ; {verdict}"))
+                .unwrap_or_else(|| {
+                    "provisional; set [reporting].noise_cv_pct to calibrate confidence".into()
+                });
+            format!(
+                "Execution + commit: {:+.2}% {direction} ({confidence}); component deltas are descriptive",
+                c.delta_pct
+            )
+        }
+        None => {
+            "Execution + commit: comparison unavailable; component deltas are descriptive".into()
+        }
+    };
+    BenchmarkComparisonTable {
+        baseline,
+        candidate,
+        headline,
+        provenance: None,
+        rows,
+    }
 }
 
 fn verdict_for(z: f64) -> Verdict {
@@ -459,6 +607,16 @@ mod tests {
         entries: impl IntoIterator<Item = (uuid::Uuid, Vec<BenchmarkRunMetric>)>,
     ) -> HashMap<uuid::Uuid, Vec<BenchmarkRunMetric>> {
         entries.into_iter().collect()
+    }
+
+    /// Feed single-run fixtures through the production aggregate comparison.
+    fn compare(pr: &JobMetric, base: &JobMetric, noise: Option<f64>) -> Option<Comparison> {
+        compare_variant(
+            &VariantRunStats::from_metrics(1, &[run(0, base.clone())]),
+            &VariantRunStats::from_metrics(1, &[run(0, pr.clone())]),
+            noise,
+        )
+        .0
     }
 
     #[test]
@@ -668,5 +826,91 @@ mod tests {
             comparison.variants[0].unavailable,
             Some(ComparisonUnavailable::IncomparableWorkload),
         );
+    }
+    /// Phase means and per-entry values use the same clean runs as the headline.
+    #[test]
+    fn comparison_tables_aggregate_phases_and_preserve_each_candidate() {
+        let specs =
+            vec![spec(0, "base", 2, None), spec(1, "new", 3, None), spec(2, "missing", 1, None)];
+        let mut baseline = metric(80_000_000, 20_000_000, 1000, 20);
+        baseline.setup_duration_us = 4_000_000;
+        let mut first = metric(70_000_000, 16_000_000, 1000, 20);
+        first.setup_duration_us = 2_000_000;
+        let mut second = metric(80_000_000, 18_000_000, 1000, 20);
+        second.setup_duration_us = 4_000_000;
+        let metrics = metric_map([
+            (specs[0].id, vec![run(0, baseline.clone()), run(1, baseline)]),
+            (specs[1].id, vec![run(0, first), run(1, second)]),
+        ]);
+        let comparison = MultiVariantComparison::from_specs(&specs, &metrics, None).unwrap();
+        let tables = comparison.tables();
+        assert_eq!(tables.len(), 2);
+        let table = &tables[0];
+        assert_eq!(table.candidate.samples, 2);
+        assert_eq!(table.candidate.requested, 3);
+        assert!(
+            table
+                .candidate
+                .combined_stddev_us
+                .unwrap()
+                > 0.0
+        );
+        assert_eq!(table.rows[0].baseline_us, Some(100_000_000.0));
+        assert_eq!(table.rows[0].candidate_us, Some(92_000_000.0));
+        assert_eq!(table.rows[0].delta_us, Some(-8_000_000.0));
+        assert_eq!(table.rows[0].delta_pct, Some(-8.0));
+        assert_eq!(table.rows[1].candidate_us, Some(3_000_000.0));
+        assert_eq!(table.rows[2].candidate_us, Some(75_000_000.0));
+        assert_eq!(table.rows[3].candidate_us, Some(17_000_000.0));
+        assert_eq!(table.rows[4].candidate_us, Some(92_000.0));
+        assert_eq!(tables[1].candidate.samples, 0);
+        assert!(
+            tables[1]
+                .rows
+                .iter()
+                .all(|r| r.candidate_us.is_none() && r.delta_pct.is_none())
+        );
+    }
+
+    /// Zero baselines keep absolute differences; incompatible workloads never produce deltas.
+    #[test]
+    fn comparison_tables_distinguish_zero_and_incomparable_baselines() {
+        let base = VariantRunStats::from_metrics(1, &[run(0, metric(0, 0, 10, 0))]);
+        let new = VariantRunStats::from_metrics(1, &[run(0, metric(100, 20, 10, 0))]);
+        let table = baseline_table(("base", "a", &base), ("new", "b", &new), None);
+        assert_eq!(table.rows[0].baseline_us, Some(0.0));
+        assert_eq!(table.rows[0].delta_us, Some(120.0));
+        assert_eq!(table.rows[0].delta_pct, None);
+        assert!(
+            table.rows[0]
+                .unavailable
+                .as_ref()
+                .unwrap()
+                .contains("zero baseline")
+        );
+        assert_eq!(
+            table
+                .baseline
+                .combined_stddev_us,
+            None
+        );
+        let mixed = VariantRunStats::from_metrics(
+            2,
+            &[run(0, metric(100, 20, 10, 0)), run(1, metric(100, 20, 11, 0))],
+        );
+        let table = baseline_table(("base", "a", &base), ("new", "b", &mixed), None);
+        assert!(
+            table
+                .rows
+                .iter()
+                .all(|r| r.delta_us.is_none() && r.delta_pct.is_none())
+        );
+        assert_eq!(
+            table
+                .candidate
+                .measured_entries,
+            None
+        );
+        assert_eq!(table.rows[4].candidate_us, None);
     }
 }

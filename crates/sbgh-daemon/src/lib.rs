@@ -3,6 +3,7 @@ mod artifact_store;
 mod bench_summary;
 mod block_validation_submission;
 mod comparison;
+mod comparison_table;
 mod duration;
 mod fleet;
 mod job_source;

@@ -269,6 +269,14 @@ impl Driver for FailedDriver {
 
 #[async_trait]
 impl RunnableJobStore for FakeSource {
+    async fn freeze_benchmark_comparisons(
+        &self,
+        _submission_id: Uuid,
+        _snapshot: sbgh_core::benchmark_report::BenchmarkComparisonSnapshot,
+    ) -> anyhow::Result<sbgh_core::benchmark_report::BenchmarkComparisonSnapshot> {
+        panic!("unexpected comparison persistence in this test")
+    }
+
     async fn claim_next(&self) -> anyhow::Result<Option<RunnableJob>> {
         Ok(self
             .job
@@ -393,6 +401,7 @@ impl RunnableJobStore for FakeSource {
             .max(1) as u32;
         let task = match job.task_kind {
             TaskKind::Benchmark => TaskReport::Benchmark(BenchmarkReportView {
+                comparison: None,
                 requested_runs: total_jobs,
                 completed_runs: completed_jobs,
             }),
@@ -1837,6 +1846,14 @@ impl BlockingSource {
 
 #[async_trait]
 impl RunnableJobStore for BlockingSource {
+    async fn freeze_benchmark_comparisons(
+        &self,
+        _submission_id: Uuid,
+        _snapshot: sbgh_core::benchmark_report::BenchmarkComparisonSnapshot,
+    ) -> anyhow::Result<sbgh_core::benchmark_report::BenchmarkComparisonSnapshot> {
+        panic!("unexpected comparison persistence in this test")
+    }
+
     async fn claim_next(&self) -> anyhow::Result<Option<RunnableJob>> {
         Ok(self
             .queue

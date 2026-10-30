@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
+use sbgh_core::benchmark_report::BenchmarkComparisonTable;
 use sbgh_core::db::fleet::ReportProjectionSeed;
 use sbgh_core::models::TaskKind;
 use sbgh_core::reporting::{ReportLifecycleState, SubmissionReportView, TaskReport};
@@ -94,14 +95,31 @@ pub(crate) fn marked_pr_comment(submission_id: uuid::Uuid, body: &str) -> String
 }
 
 /// Successful-run report data passed to surfaces at terminal completion.
-/// Surfaces consume only the fields they own: GitHub uses the PR baseline
-/// comparison, while Slack uses the multi-variant comparison for v22 ad-hoc
-/// comparison submissions.
+/// Both providers consume the same frozen comparison tables.
 pub struct CompletionReport<'a> {
     pub snapshot: SubmissionReportView,
     pub summary: &'a serde_json::Value,
     pub baseline_comparison: Option<&'a BaselineComparison>,
     pub multi_variant_comparison: Option<&'a MultiVariantComparison>,
+}
+
+impl CompletionReport<'_> {
+    /// Use frozen tables when available, otherwise the supplied comparison inputs.
+    pub fn comparison_tables(&self) -> Vec<BenchmarkComparisonTable> {
+        let TaskReport::Benchmark(detail) = &self.snapshot.task else {
+            return Vec::new();
+        };
+        if let Some(snapshot) = &detail.comparison {
+            return snapshot.tables().to_vec();
+        }
+        self.multi_variant_comparison
+            .map(MultiVariantComparison::tables)
+            .or_else(|| {
+                self.baseline_comparison
+                    .map(|c| vec![c.table.clone()])
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// A job's reporting surface — the whole lifecycle on one target family. Built
@@ -253,6 +271,7 @@ impl GitHubReportSurface {
         task: &TaskReport,
         summary: &serde_json::Value,
         comparison: Option<&BaselineComparison>,
+        tables: &[BenchmarkComparisonTable],
     ) -> String {
         match task {
             TaskReport::BlockValidation(result) => {
@@ -271,6 +290,7 @@ impl GitHubReportSurface {
                     archive_dir,
                     parsed.as_ref(),
                     comparison,
+                    tables,
                 )
             }
         }
@@ -705,9 +725,24 @@ impl ReportSurface for GitHubReportSurface {
             };
             return combine_projection_results(comment_result, check_result);
         }
-        let body = self
-            .completed_body(&report.snapshot.task, report.summary, report.baseline_comparison)
+        let tables = report.comparison_tables();
+        let mut body = self
+            .completed_body(
+                &report.snapshot.task,
+                report.summary,
+                report.baseline_comparison,
+                &tables,
+            )
             .await;
+        if let TaskReport::Benchmark(detail) = &report.snapshot.task {
+            if let Some(reason) = detail
+                .comparison
+                .as_ref()
+                .and_then(|s| s.unavailable_reason())
+            {
+                body.push_str(&format!("\n\nComparison unavailable: {reason}\n"));
+            }
+        }
         let comment_result = self
             .update_comment(&body)
             .await;
@@ -1039,6 +1074,7 @@ mod tests {
     ) -> SubmissionReportView {
         snapshot(
             TaskReport::Benchmark(sbgh_core::reporting::BenchmarkReportView {
+                comparison: None,
                 requested_runs: total_jobs,
                 completed_runs: completed_jobs,
             }),
@@ -1534,6 +1570,14 @@ mod tests {
 
     #[async_trait]
     impl RunnableJobStore for RecordingStore {
+        async fn freeze_benchmark_comparisons(
+            &self,
+            _submission_id: Uuid,
+            _snapshot: sbgh_core::benchmark_report::BenchmarkComparisonSnapshot,
+        ) -> anyhow::Result<sbgh_core::benchmark_report::BenchmarkComparisonSnapshot> {
+            panic!("unexpected comparison persistence in this test")
+        }
+
         async fn set_plan_message_ts(&self, _j: &RunnableJob, ts: &str) -> anyhow::Result<()> {
             self.persisted
                 .lock()

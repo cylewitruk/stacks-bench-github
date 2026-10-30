@@ -3221,7 +3221,7 @@ impl FleetStore for PostgresFleetStore {
     async fn unprojected_events(&self, limit: u32) -> sbgh_core::Result<Vec<StoredAttemptEvent>> {
         let rows = sqlx::query(
             r#"
-            SELECT event.attempt_id,
+            SELECT event.received_at, event.attempt_id,
                    attempt.job_id,
                    event.reliable_seq,
                    event.payload,
@@ -3229,6 +3229,7 @@ impl FleetStore for PostgresFleetStore {
               FROM worker_attempt_event event
               JOIN worker_attempt attempt ON attempt.attempt_id = event.attempt_id
              WHERE event.projected_at IS NULL
+               AND (event.projection_retry_after IS NULL OR event.projection_retry_after <= NOW())
                AND event.reliable_seq = attempt.projected_reliable_seq + 1
                AND event.reliable_seq <= attempt.highest_contiguous_reliable_seq
                AND (
@@ -3252,6 +3253,9 @@ impl FleetStore for PostgresFleetStore {
                     .try_get("payload")
                     .core()?;
                 Ok(StoredAttemptEvent {
+                    received_at: row
+                        .try_get("received_at")
+                        .core()?,
                     attempt_id: row
                         .try_get("attempt_id")
                         .core()?,
@@ -3267,6 +3271,25 @@ impl FleetStore for PostgresFleetStore {
                 })
             })
             .collect()
+    }
+
+    async fn defer_event_projection(
+        &self,
+        attempt_id: Uuid,
+        reliable_seq: u64,
+        retry_at: DateTime<Utc>,
+    ) -> sbgh_core::Result<()> {
+        sqlx::query(
+            "UPDATE worker_attempt_event SET projection_retry_after = $3
+                     WHERE attempt_id = $1 AND reliable_seq = $2 AND projected_at IS NULL",
+        )
+        .bind(attempt_id)
+        .bind(reliable_seq as i64)
+        .bind(retry_at)
+        .execute(&self.pool)
+        .await
+        .core()?;
+        Ok(())
     }
 
     async fn attempt_projection_is_authoritative(

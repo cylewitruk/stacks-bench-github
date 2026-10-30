@@ -193,6 +193,36 @@ The report response is the same provider-neutral snapshot used by GitHub and
 Slack rendering. It contains aggregate identity/lifecycle, artifacts, and one
 exhaustive tagged task detail:
 
+Benchmark detail includes `comparison`, absent (`null`) until evaluated. A frozen
+outcome is one of:
+
+- `{"status":"tables","tables":[...]}`: one table per candidate.
+- `{"status":"unavailable","reason":"..."}`: an applicable comparison is missing.
+- `{"status":"not_applicable"}`: no comparison applies; providers omit a warning.
+
+Tables include refs/commits, clean-run counts, combined sample standard deviation
+and timing rows. Durations and absolute deltas use microseconds; positive
+`delta_pct` means increased duration. Missing values are `null` with a reason.
+Phase totals are means across promoted runs; per-entry values divide by measured
+replay items (blocks for block-range workloads), not repetitions or profiler rows.
+Optional `provenance` records the baseline repository/date, selection policy and
+comparison source. Links use frozen commit identities.
+
+GitHub comparison lookups settle missing/invalid targets immediately (HTTP
+404/410/422 or a deleted PR head repository). Temporary failures return the event
+to the pending queue, with a durable 30-second delay and no sleeping in the
+projection loop. Each request has a 10-second timeout. The retry window ends
+20 minutes after the terminal event's original database receipt time; neither
+worker clocks nor daemon restarts reset it. A failed lookup after that deadline
+freezes an unavailable outcome and proceeds with terminal publication. Comparison
+storage failures still leave projection pending; they never change the benchmark
+outcome.
+Evaluation happens at submission completion and is reused after restart, including
+unavailable and not-applicable outcomes. Older reports without an evaluation
+return `comparison: null`. Storage uses a versioned object envelope; unsupported
+versions or malformed required data are explicit errors. GitHub and Slack display
+at most four tables; the API retains all candidates.
+
 ```json
 {
   "identity": {

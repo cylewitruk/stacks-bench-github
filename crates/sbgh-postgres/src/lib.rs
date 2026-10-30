@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod application;
+mod benchmark_report;
 mod error;
 mod mapping;
 pub mod migrate;

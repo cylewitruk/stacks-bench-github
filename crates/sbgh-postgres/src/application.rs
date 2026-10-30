@@ -1,3 +1,4 @@
+use sbgh_core::benchmark_report::BenchmarkComparisonSnapshot;
 use sbgh_core::models::{GithubInstallation, Job};
 use sbgh_core::models::{JobSource, TaskKind};
 use sbgh_core::reporting::{
@@ -209,11 +210,17 @@ pub async fn submission_report(
     let terminal_artifacts = terminal_report_artifacts(pool, current_job_id).await?;
     let forensics = terminal_report_forensics(pool, current_job_id).await?;
 
+    let comparison_snapshot = if task_kind == TaskKind::Benchmark {
+        benchmark_comparisons(pool, submission_id).await?
+    } else {
+        None
+    };
     let (task, task_artifacts) = match task_kind {
         TaskKind::Benchmark => (
             TaskReport::Benchmark(BenchmarkReportView {
                 requested_runs: requested_runs.max(0) as u32,
                 completed_runs: completed_jobs,
+                comparison: comparison_snapshot,
             }),
             Vec::new(),
         ),
@@ -541,4 +548,22 @@ fn nonnegative_u64(value: i64, field: &str) -> Result<u64> {
 
 fn other(error: impl std::error::Error + Send + Sync + 'static) -> sbgh_core::Error {
     sbgh_core::Error::Other(anyhow::Error::new(error))
+}
+
+/// Read frozen terminal comparisons without consulting live provider state.
+async fn benchmark_comparisons(
+    pool: &Pool,
+    submission_id: Uuid,
+) -> Result<Option<BenchmarkComparisonSnapshot>> {
+    let payload: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT comparison_snapshot FROM benchmark_comparison_report WHERE task_submission_id = $1",
+    )
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(other)?;
+    payload
+        .map(crate::benchmark_report::decode)
+        .transpose()
+        .map_err(sbgh_core::Error::Other)
 }

@@ -216,7 +216,7 @@ impl GitHubApi for OctocrabClient {
         let head_repo = head
             .repo
             .as_ref()
-            .ok_or_else(|| Error::Config("PR head missing repo (orphaned ref?)".into()))?;
+            .ok_or(Error::OrphanedPullRequestHead)?;
         let base_repo = base
             .repo
             .as_ref()
@@ -345,7 +345,7 @@ impl GitHubApi for OctocrabClient {
         {
             Ok(r) => r,
             Err(e) if is_not_found(&e) => return Ok(None),
-            Err(e) => return Err(Error::Other(anyhow::Error::new(e))),
+            Err(e) => return Err(e.into()),
         };
         // Prefer the committer date (when the commit landed); fall back to the
         // author date. Either may be absent — `committed_at` is Optional.

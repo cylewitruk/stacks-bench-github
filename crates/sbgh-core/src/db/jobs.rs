@@ -35,6 +35,7 @@ use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
 use crate::Result;
+use crate::benchmark_report::BenchmarkComparisonSnapshot;
 use crate::models::{
     GithubPullRequestJob, GithubUserJob, GithubWebhookJob, Job, JobEvent, JobEventKind,
     JobEventStatus, JobMetric, JobResult, NewJobEvent, ResolvedCommit, SubmissionSpec,
@@ -264,6 +265,13 @@ pub trait JobStore: crate::db::SubmissionStore + Send + Sync + 'static {
     async fn lookup_submission_spec(&self, spec_id: Uuid) -> Result<Option<SubmissionSpec>>;
 
     async fn lookup_submission_specs(&self, submission_id: Uuid) -> Result<Vec<SubmissionSpec>>;
+
+    /// Freeze a terminal comparison evaluation, including absence; retries return the original.
+    async fn freeze_benchmark_comparisons(
+        &self,
+        submission_id: Uuid,
+        snapshot: BenchmarkComparisonSnapshot,
+    ) -> Result<BenchmarkComparisonSnapshot>;
 
     /// Rebuild the canonical provider-neutral snapshot for one submission.
     /// Storage implementations own durable joins; rendering and publication

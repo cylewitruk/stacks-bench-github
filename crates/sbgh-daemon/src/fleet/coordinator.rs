@@ -18,7 +18,9 @@ use crate::artifact_store::{ArtifactStore, SUBMISSION_SQLITE_RELATIVE, submissio
 use crate::job_source::{ProgressTarget, RunnableJob, RunnableJobStore};
 use crate::report::{ReportSurface, build_report_surface};
 use crate::report_event::PhaseLabel;
-use crate::reporter::{Reporter, ReporterDependencies, fleet_reporting_ready};
+use crate::reporter::{
+    ComparisonLookupPending, Reporter, ReporterDependencies, fleet_reporting_ready,
+};
 use crate::shutdown::Shutdown;
 use crate::slack_report::SlackSessionRegistry;
 
@@ -510,12 +512,21 @@ impl FleetCoordinator {
                     self.plan_next_repeat(&terminal_job, &outcome)
                         .await?;
                     reporter
-                        .report_fleet_terminal(surface.as_ref(), &outcome)
+                        .report_fleet_terminal(surface.as_ref(), &outcome, event.received_at)
                         .await
                         .context("projecting terminal event")
                 }
             };
             if let Err(error) = projection {
+                if let Some(pending) = error.downcast_ref::<ComparisonLookupPending>() {
+                    self.fleet
+                        .defer_event_projection(
+                            event.attempt_id,
+                            event.reliable_seq,
+                            pending.retry_at,
+                        )
+                        .await?;
+                }
                 tracing::warn!(
                     attempt_id = %event.attempt_id,
                     reliable_seq = event.reliable_seq,

@@ -11,22 +11,31 @@
 //! A test-only `run` method retains the former in-process path as a
 //! behavior-parity harness; it is not compiled into the production daemon.
 
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
+use sbgh_core::benchmark_report::{BenchmarkComparisonProvenance, BenchmarkComparisonSnapshot};
 use sbgh_core::config::DaemonConfig;
+use sbgh_core::db::{BaselineSelection, BenchmarkRunMetric};
 #[cfg(test)]
 use sbgh_core::models::{GitRefKind, ResolvedCommit};
-use sbgh_github::{CheckRunOutput, CheckRunState, CheckRunUpdate, GitHubApi};
+use sbgh_github::{
+    CheckRunOutput, CheckRunState, CheckRunUpdate, GitHubApi, GitHubError, GitHubResult,
+};
 use tokio::sync::OnceCell;
 #[cfg(test)]
 use tokio::sync::{mpsc, oneshot};
+use tokio::time;
 
 use crate::artifact_store::ArtifactStore;
 #[cfg(test)]
 use crate::artifact_store::{ArtifactStoreConfig, build_store_or_local};
 use crate::bench_summary::RunResult;
-use crate::comparison::{BaselineComparison, MultiVariantComparison, compare};
+use crate::comparison::{self, BaselineComparison, MultiVariantComparison, VariantRunStats};
 use crate::job_source::{ProgressTarget, RunnableJob, RunnableJobStore};
 #[cfg(test)]
 use crate::report::build_report_surface;
@@ -97,6 +106,87 @@ pub struct Reporter {
     #[allow(dead_code)]
     slack_sessions: Arc<SlackSessionRegistry>,
     job: RunnableJob,
+}
+
+/// Wall-clock opportunity for optional comparison enrichment after terminal receipt.
+const COMPARISON_LOOKUP_BUDGET: chrono::Duration = chrono::Duration::minutes(20);
+/// Delay between projection attempts; enforced by the durable event queue.
+const COMPARISON_LOOKUP_RETRY_DELAY: chrono::Duration = chrono::Duration::seconds(30);
+/// Bound one request; retries never sleep in the projection loop.
+const COMPARISON_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A transient comparison failure that should defer this event, not the projector.
+#[derive(Debug)]
+pub struct ComparisonLookupPending {
+    /// Earliest time to retry, bounded by the original event's deadline.
+    pub retry_at: DateTime<Utc>,
+}
+
+impl fmt::Display for ComparisonLookupPending {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "comparison lookup temporarily unavailable; retry at {}", self.retry_at)
+    }
+}
+impl std::error::Error for ComparisonLookupPending {}
+
+/// A completed lookup or a settled absence; transient failures return an error.
+#[derive(Debug)]
+enum ComparisonLookup<T> {
+    /// Provider supplied the requested value.
+    Available(T),
+    /// The comparison cannot be obtained, or its wall-clock budget expired.
+    Unavailable(&'static str),
+}
+
+/// Attempt one lookup, using the persisted terminal-event timestamp as the budget anchor.
+async fn comparison_lookup<T>(
+    request: impl Future<Output = GitHubResult<T>>,
+    received_at: DateTime<Utc>,
+) -> anyhow::Result<ComparisonLookup<T>> {
+    match time::timeout(COMPARISON_LOOKUP_TIMEOUT, request).await {
+        Ok(Ok(value)) => return Ok(ComparisonLookup::Available(value)),
+        Ok(Err(GitHubError::Response { status: 404 | 410 | 422, .. })) => {
+            return Ok(ComparisonLookup::Unavailable(
+                "GitHub comparison target is missing or no longer comparable",
+            ));
+        }
+        Ok(Err(GitHubError::OrphanedPullRequestHead)) => {
+            return Ok(ComparisonLookup::Unavailable(
+                "PR head repository was deleted; comparison unavailable",
+            ));
+        }
+        Ok(Err(error)) => tracing::warn!(%error, "benchmark comparison lookup failed"),
+        Err(_) => tracing::warn!("benchmark comparison lookup timed out"),
+    }
+    let deadline = received_at + COMPARISON_LOOKUP_BUDGET;
+    let now = Utc::now();
+    if now >= deadline {
+        return Ok(ComparisonLookup::Unavailable(
+            "GitHub comparison lookup failed within the retry window",
+        ));
+    }
+    Err(ComparisonLookupPending {
+        retry_at: (now + COMPARISON_LOOKUP_RETRY_DELAY).min(deadline),
+    }
+    .into())
+}
+
+/// Baseline lookup outcome; operational failures travel separately as errors.
+struct BaselineLookup {
+    /// Comparable baseline and measured values when available.
+    comparison: Option<BaselineComparison>,
+    /// Stable explanation when no comparison can be selected.
+    unavailable_reason: Option<&'static str>,
+}
+
+impl BaselineLookup {
+    /// Record a settled absence rather than a transient lookup failure.
+    fn unavailable(reason: &'static str) -> Self {
+        Self {
+            comparison: None,
+            unavailable_reason: Some(reason),
+        }
+    }
 }
 
 pub(crate) struct ReporterDependencies {
@@ -180,8 +270,9 @@ impl Reporter {
         &self,
         surface: &dyn ReportSurface,
         outcome: &sbgh_fleet::TerminalOutcome,
+        received_at: DateTime<Utc>,
     ) -> anyhow::Result<()> {
-        let snapshot = self
+        let mut snapshot = self
             .jobs
             .submission_report(self.job.task_submission_id)
             .await?
@@ -203,16 +294,37 @@ impl Reporter {
                     "completed terminal outcome disagrees with canonical lifecycle {:?}",
                     snapshot.lifecycle.state
                 );
-                let (multi_variant_comparison, baseline_comparison) = match &snapshot.task {
-                    sbgh_core::reporting::TaskReport::Benchmark(_) => (
-                        self.multi_variant_comparison()
-                            .await,
-                        self.baseline_comparison(summary)
-                            .await,
-                    ),
-                    sbgh_core::reporting::TaskReport::BuildOnly(_)
-                    | sbgh_core::reporting::TaskReport::BlockValidation(_) => (None, None),
-                };
+                let (multi_variant_comparison, baseline_comparison, unavailable_reason) =
+                    match &snapshot.task {
+                        sbgh_core::reporting::TaskReport::Benchmark(detail)
+                            if detail.comparison.is_none()
+                                && snapshot.lifecycle.state
+                                    == sbgh_core::reporting::ReportLifecycleState::Completed =>
+                        {
+                            let multi = self
+                                .multi_variant_comparison()
+                                .await?;
+                            if multi.is_some() {
+                                (multi, None, None)
+                            } else {
+                                let lookup = self
+                                    .baseline_comparison(summary, received_at)
+                                    .await?;
+                                (
+                                    None,
+                                    lookup.comparison,
+                                    lookup
+                                        .unavailable_reason
+                                        .map(String::from),
+                                )
+                            }
+                        }
+                        sbgh_core::reporting::TaskReport::Benchmark(_)
+                        | sbgh_core::reporting::TaskReport::BuildOnly(_)
+                        | sbgh_core::reporting::TaskReport::BlockValidation(_) => {
+                            (None, None, None)
+                        }
+                    };
                 anyhow::ensure!(
                     block_validation.is_some()
                         == matches!(
@@ -221,6 +333,37 @@ impl Reporter {
                         ),
                     "terminal outcome task detail disagrees with canonical submission report"
                 );
+                if snapshot.lifecycle.state == sbgh_core::reporting::ReportLifecycleState::Completed
+                {
+                    if let sbgh_core::reporting::TaskReport::Benchmark(detail) = &mut snapshot.task
+                    {
+                        if detail.comparison.is_none() {
+                            let tables = multi_variant_comparison
+                                .as_ref()
+                                .map(MultiVariantComparison::tables)
+                                .or_else(|| {
+                                    baseline_comparison
+                                        .as_ref()
+                                        .map(|c| vec![c.table.clone()])
+                                })
+                                .unwrap_or_default();
+                            let frozen = self
+                                .jobs
+                                .freeze_benchmark_comparisons(
+                                    self.job.task_submission_id,
+                                    if !tables.is_empty() {
+                                        BenchmarkComparisonSnapshot::Tables { tables }
+                                    } else if let Some(reason) = unavailable_reason {
+                                        BenchmarkComparisonSnapshot::Unavailable { reason }
+                                    } else {
+                                        BenchmarkComparisonSnapshot::NotApplicable
+                                    },
+                                )
+                                .await?;
+                            detail.comparison = Some(frozen);
+                        }
+                    }
+                }
                 surface
                     .completed(CompletionReport {
                         snapshot,
@@ -437,35 +580,43 @@ impl Reporter {
         Err(anyhow::anyhow!("{msg}"))
     }
 
-    /// Write the terminal state (DB + GitHub). Returns `Some(err)` when the run
-    /// loop should back off: a persistence failure, or a recipe `SetupError`
-    /// (the run couldn't start) — preserving the prior `execute` semantics.
-    /// Best-effort comparison against the baseline for a completed PR run.
-    /// Resolves the PR's base ref and head identity (`get_pull_request`), the
-    /// merge-base (`compare_commits`), the matching baseline (`find_baseline`),
-    /// and this run's metric, then [`compare`]s them. `None` (→ absolute-only
-    /// render) for non-PR jobs, no comparable baseline, or any lookup/parse
-    /// error — reporting is non-fatal.
-    async fn baseline_comparison(&self, summary: &serde_json::Value) -> Option<BaselineComparison> {
+    /// Resolve the PR baseline; transient lookup errors leave projection retryable.
+    async fn baseline_comparison(
+        &self,
+        summary: &serde_json::Value,
+        received_at: DateTime<Utc>,
+    ) -> anyhow::Result<BaselineLookup> {
         let ProgressTarget::PullRequest { pr_number, .. } = &self.job.progress else {
-            return None;
+            return Ok(BaselineLookup {
+                comparison: None,
+                unavailable_reason: None,
+            });
         };
         let pr_number = *pr_number as u64;
-        let workload_key = self
+        let Some(workload_key) = self
             .job
             .workload_key
-            .as_deref()?;
+            .as_deref()
+        else {
+            return Ok(BaselineLookup::unavailable(
+                "The benchmark workload identity is unavailable",
+            ));
+        };
 
         // PR base ref + head identity (the issue_comment payload didn't carry them).
-        let pr = match self
-            .gh
-            .get_pull_request(self.job.installation_id, &self.job.repository, pr_number)
-            .await
+        let pr = match comparison_lookup(
+            async {
+                self.gh
+                    .get_pull_request(self.job.installation_id, &self.job.repository, pr_number)
+                    .await
+            },
+            received_at,
+        )
+        .await?
         {
-            Ok(pr) => pr,
-            Err(e) => {
-                tracing::debug!(job_id = %self.job.id, error = ?e, "vs-baseline: get_pull_request failed (absolute-only)");
-                return None;
+            ComparisonLookup::Available(pr) => pr,
+            ComparisonLookup::Unavailable(reason) => {
+                return Ok(BaselineLookup::unavailable(reason));
             }
         };
 
@@ -481,26 +632,34 @@ impl Reporter {
                 current_head = %pr.head.sha,
                 "vs-baseline: PR head moved during the run; absolute-only",
             );
-            return None;
+            return Ok(BaselineLookup::unavailable(
+                "The PR head advanced beyond the benchmarked commit",
+            ));
         }
 
         // Merge-base (fork point), cross-fork-safe head form.
-        let merge_base = match self
-            .gh
-            .compare_commits(
-                self.job.installation_id,
-                &self.job.repository,
-                &pr.base.branch,
-                &pr.head.repo.owner,
-                &pr.head.branch,
-            )
-            .await
+        let merge_base = match comparison_lookup(
+            async {
+                self.gh
+                    .compare_commits(
+                        self.job.installation_id,
+                        &self.job.repository,
+                        &pr.base.branch,
+                        &pr.head.repo.owner,
+                        &pr.head.branch,
+                    )
+                    .await
+            },
+            received_at,
+        )
+        .await?
         {
-            Ok(Some(mb)) => mb,
-            Ok(None) => return None,
-            Err(e) => {
-                tracing::debug!(job_id = %self.job.id, error = ?e, "vs-baseline: compare_commits failed (absolute-only)");
-                return None;
+            ComparisonLookup::Available(Some(mb)) => mb,
+            ComparisonLookup::Available(None) => {
+                return Ok(BaselineLookup::unavailable("No merge base is available for this PR"));
+            }
+            ComparisonLookup::Unavailable(reason) => {
+                return Ok(BaselineLookup::unavailable(reason));
             }
         };
 
@@ -517,55 +676,103 @@ impl Reporter {
             .await
         {
             Ok(Some(b)) => b,
-            Ok(None) => return None,
-            Err(e) => {
-                tracing::debug!(job_id = %self.job.id, error = ?e, "vs-baseline: find_baseline failed (absolute-only)");
-                return None;
+            Ok(None) => {
+                return Ok(BaselineLookup::unavailable(
+                    "No matching baseline exists for the benchmarked revision and workload",
+                ));
             }
+            Err(e) => return Err(anyhow::anyhow!(e).context("resolving PR benchmark comparison")),
         };
 
-        // This run's metric (the same extraction we persist), from run.json.
-        let pr_metric = self
-            .pr_metric(summary)
-            .await?;
-        let comparison = compare(
-            &pr_metric,
-            &baseline.metric,
+        let baseline_stats = VariantRunStats::from_metrics(
+            1,
+            &[BenchmarkRunMetric {
+                task_run_index: 0,
+                metric: baseline.metric.clone(),
+            }],
+        );
+        let mut runs = match self
+            .jobs
+            .benchmark_run_metrics(self.job.task_spec_id)
+            .await
+        {
+            Ok(runs) => runs,
+            Err(error) => {
+                return Err(anyhow::anyhow!(error).context("resolving PR benchmark comparison"));
+            }
+        };
+        if runs.is_empty() && self.job.requested_run_count == 1 {
+            runs.extend(
+                self.pr_metric(summary)
+                    .await
+                    .map(|metric| BenchmarkRunMetric { task_run_index: 0, metric }),
+            );
+        }
+        let candidate_stats = VariantRunStats::from_metrics(self.job.requested_run_count, &runs);
+        let (comparison, _) = comparison::compare_variant(
+            &baseline_stats,
+            &candidate_stats,
             self.config
                 .reporting
                 .noise_cv_pct,
-        )?;
-
-        Some(BaselineComparison {
+        );
+        let mut table = comparison::baseline_table(
+            (&baseline.git_ref_display, &baseline.commit, &baseline_stats),
+            (&pr.head.branch, &self.job.commit, &candidate_stats),
             comparison,
-            baseline_repo: baseline.repository,
-            baseline_commit: baseline.commit,
-            baseline_ref: baseline.git_ref_display,
-            baseline_committed_at: baseline.committed_at,
-            selection: baseline.selection,
-            base_repo: self.job.repository.clone(),
-            head_owner: pr.head.repo.owner,
-            head_ref: pr.head.branch,
+        );
+
+        let selection = match baseline.selection {
+            BaselineSelection::Exact => "exact fork-point",
+            BaselineSelection::NearestBefore => "nearest baseline before fork-point",
+        };
+
+        table.provenance = Some(BenchmarkComparisonProvenance {
+            baseline_repository: baseline.repository.clone(),
+            baseline_committed_at: baseline
+                .committed_at
+                .map(|d| {
+                    d.format("%Y-%m-%d")
+                        .to_string()
+                }),
+            selection: selection.into(),
+            comparison_repository: self.job.repository.clone(),
+            candidate_owner: pr.head.repo.owner.clone(),
+        });
+        Ok(BaselineLookup {
+            unavailable_reason: None,
+            comparison: Some(BaselineComparison {
+                comparison,
+                table,
+                baseline_repo: baseline.repository,
+                baseline_commit: baseline.commit,
+                baseline_ref: baseline.git_ref_display,
+                baseline_committed_at: baseline.committed_at,
+                selection: baseline.selection,
+                base_repo: self.job.repository.clone(),
+                head_owner: pr.head.repo.owner,
+                head_ref: pr.head.branch,
+            }),
         })
     }
 
-    /// Best-effort comparison summary for an multi-variant
+    /// Resolve a multi-variant comparison, propagating transient storage errors for a
     /// benchmark. Computed only after the current terminal state
     /// has been persisted, so the final run's promoted metric is included.
-    async fn multi_variant_comparison(&self) -> Option<MultiVariantComparison> {
+    async fn multi_variant_comparison(&self) -> anyhow::Result<Option<MultiVariantComparison>> {
         if self
             .job
             .submission_requested_run_count
             <= self.job.requested_run_count
         {
-            return None;
+            return Ok(None);
         }
         if self.job.submission_run_index + 1
             < self
                 .job
                 .submission_requested_run_count
         {
-            return None;
+            return Ok(None);
         }
 
         let specs = match self
@@ -574,10 +781,9 @@ impl Reporter {
             .await
         {
             Ok(specs) if specs.len() > 1 => specs,
-            Ok(_) => return None,
+            Ok(_) => return Ok(None),
             Err(e) => {
-                tracing::debug!(job_id = %self.job.id, error = ?e, "group comparison: loading specs failed");
-                return None;
+                return Err(anyhow::anyhow!(e).context("loading multi-variant comparison metrics"));
             }
         };
 
@@ -592,24 +798,20 @@ impl Reporter {
                     metrics_by_spec.insert(spec.id, metrics);
                 }
                 Err(e) => {
-                    tracing::debug!(
-                        job_id = %self.job.id,
-                        task_spec_id = %spec.id,
-                        error = ?e,
-                        "group comparison: loading metrics failed",
+                    return Err(
+                        anyhow::anyhow!(e).context("loading multi-variant comparison metrics")
                     );
-                    return None;
                 }
             }
         }
 
-        MultiVariantComparison::from_specs(
+        Ok(MultiVariantComparison::from_specs(
             &specs,
             &metrics_by_spec,
             self.config
                 .reporting
                 .noise_cv_pct,
-        )
+        ))
     }
 
     /// This run's metric, parsed from the archived `run.json` referenced in the
@@ -656,7 +858,8 @@ impl Reporter {
                 tracing::info!(job_id = %self.job.id, "job result persisted (status=completed)");
                 let multi_variant_comparison = self
                     .multi_variant_comparison()
-                    .await;
+                    .await
+                    .unwrap();
                 if let Some(comparison) = &multi_variant_comparison {
                     tracing::debug!(
                         job_id = %self.job.id,
@@ -665,8 +868,10 @@ impl Reporter {
                     );
                 }
                 let comparison = self
-                    .baseline_comparison(&summary)
-                    .await;
+                    .baseline_comparison(&summary, Utc::now())
+                    .await
+                    .unwrap()
+                    .comparison;
                 let snapshot = self
                     .test_report_snapshot(
                         sbgh_core::reporting::ReportLifecycleState::Completed,
@@ -796,6 +1001,7 @@ impl Reporter {
         };
         let task = match self.job.task_kind {
             sbgh_core::models::TaskKind::Benchmark => TaskReport::Benchmark(BenchmarkReportView {
+                comparison: None,
                 requested_runs: self
                     .job
                     .submission_requested_run_count
@@ -1232,6 +1438,8 @@ mod tests {
         specs: Vec<SubmissionSpec>,
         metrics: HashMap<Uuid, Vec<BenchmarkRunMetric>>,
         report: Option<sbgh_core::reporting::SubmissionReportView>,
+        frozen: StdMutex<Option<BenchmarkComparisonSnapshot>>,
+        fail_freeze: std::sync::atomic::AtomicBool,
         submission_specs_calls: std::sync::atomic::AtomicUsize,
     }
 
@@ -1268,6 +1476,25 @@ mod tests {
 
     #[async_trait]
     impl RunnableJobStore for RecordingStore {
+        async fn freeze_benchmark_comparisons(
+            &self,
+            _submission_id: Uuid,
+            _snapshot: sbgh_core::benchmark_report::BenchmarkComparisonSnapshot,
+        ) -> anyhow::Result<sbgh_core::benchmark_report::BenchmarkComparisonSnapshot> {
+            if self
+                .fail_freeze
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                anyhow::bail!("temporary comparison storage outage");
+            }
+            Ok(self
+                .frozen
+                .lock()
+                .unwrap()
+                .get_or_insert(_snapshot)
+                .clone())
+        }
+
         async fn claim_next(&self) -> anyhow::Result<Option<RunnableJob>> {
             Ok(None)
         }
@@ -1328,7 +1555,19 @@ mod tests {
             &self,
             _task_submission_id: Uuid,
         ) -> anyhow::Result<Option<sbgh_core::reporting::SubmissionReportView>> {
-            Ok(self.report.clone())
+            let mut report = self.report.clone();
+            if let Some(report) = &mut report {
+                if let (sbgh_core::reporting::TaskReport::Benchmark(detail), Some(frozen)) = (
+                    &mut report.task,
+                    self.frozen
+                        .lock()
+                        .unwrap()
+                        .as_ref(),
+                ) {
+                    detail.comparison = Some(frozen.clone());
+                }
+            }
+            Ok(report)
         }
         async fn fail(
             &self,
@@ -1941,13 +2180,32 @@ mod tests {
 
         let summary = serde_json::json!({ "run_json_archived_path": run_json_key });
         let c = reporter
-            .baseline_comparison(&summary)
+            .baseline_comparison(&summary, Utc::now())
             .await
+            .unwrap()
+            .comparison
             .expect("a comparable baseline → Some");
 
-        assert!((c.comparison.delta_pct - 1.8).abs() < 0.01, "delta {}", c.comparison.delta_pct);
-        assert_eq!(c.comparison.verdict, crate::comparison::Verdict::Strong);
-        assert!(c.comparison.sigma.unwrap() > 3.0);
+        assert!(
+            (c.comparison
+                .unwrap()
+                .delta_pct
+                - 1.8)
+                .abs()
+                < 0.01,
+            "delta {}",
+            c.comparison
+                .unwrap()
+                .delta_pct
+        );
+        assert_eq!(c.comparison.unwrap().verdict, crate::comparison::Verdict::Strong);
+        assert!(
+            c.comparison
+                .unwrap()
+                .sigma
+                .unwrap()
+                > 3.0
+        );
         assert_eq!(c.baseline_repo, "stacks-network/stacks-core");
         assert_eq!(c.baseline_commit, "basecommit0");
         assert_eq!(c.baseline_ref, "develop");
@@ -1955,6 +2213,20 @@ mod tests {
         assert_eq!(c.head_owner, "cylewitruk");
         assert_eq!(c.head_ref, "feat/foo");
         assert_eq!(c.selection, sbgh_core::db::BaselineSelection::NearestBefore);
+        let rendered = crate::comparison_table::github(&[c.table]);
+        assert_eq!(
+            rendered
+                .matches("nearest baseline before fork-point")
+                .count(),
+            1
+        );
+        assert_eq!(
+            rendered
+                .matches("committed ")
+                .count(),
+            1
+        );
+        assert!(!rendered.contains("Baseline source:"));
     }
 
     #[tokio::test]
@@ -1996,6 +2268,7 @@ mod tests {
         let comparison = reporter
             .multi_variant_comparison()
             .await
+            .unwrap()
             .expect("final comparison run computes submission summary");
 
         assert_eq!(
@@ -2070,7 +2343,7 @@ mod tests {
             .expect("comparison updates the shared message");
         assert!(rendered.contains("release/3.4.0.0.2"), "{rendered}");
         assert!(rendered.contains("release/3.4.0.0.3"), "{rendered}");
-        assert!(rendered.contains("+1.80% slower"), "{rendered}");
+        assert!(rendered.contains("+1.80%"), "{rendered}");
         assert!(rendered.contains("Run: 2/2"), "{rendered}");
     }
 
@@ -2089,8 +2362,10 @@ mod tests {
         );
         assert!(
             reporter
-                .baseline_comparison(&serde_json::json!({}))
+                .baseline_comparison(&serde_json::json!({}), Utc::now())
                 .await
+                .unwrap()
+                .comparison
                 .is_none(),
         );
     }
@@ -2131,8 +2406,10 @@ mod tests {
         );
         assert!(
             reporter
-                .baseline_comparison(&serde_json::json!({}))
+                .baseline_comparison(&serde_json::json!({}), Utc::now())
                 .await
+                .unwrap()
+                .comparison
                 .is_none(),
             "a moved PR head must not compare across commits",
         );
@@ -2208,6 +2485,7 @@ mod tests {
                     summary: serde_json::json!({}),
                     block_validation: Some(result),
                 },
+                Utc::now(),
             )
             .await
             .unwrap();
@@ -2219,5 +2497,558 @@ mod tests {
             0,
             "validation must not enter benchmark comparison reads",
         );
+    }
+    /// Restart replay uses frozen comparisons even when the current PR is unavailable.
+    #[tokio::test]
+    async fn frozen_comparison_report_replays_github_comment_and_check_without_ref_lookup() {
+        let tmp = TempDir::new().unwrap();
+        let gh = Arc::new(FakeGitHub::new());
+        let job = job_with(ProgressTarget::PullRequest {
+            pr_number: 7,
+            comment_id: Some(12),
+            check_run_id: Some(34),
+            check_run_url: None,
+        });
+        let mut reporter = Reporter::new(
+            Arc::new(no_report_config(&tmp)),
+            Arc::new(RecordingStore::default()),
+            gh.clone(),
+            Arc::new(OnceCell::new()),
+            None,
+            Default::default(),
+            job,
+        );
+        let mut snapshot = reporter
+            .test_report_snapshot(sbgh_core::reporting::ReportLifecycleState::Completed, None)
+            .await;
+        let sbgh_core::reporting::TaskReport::Benchmark(detail) = &mut snapshot.task else {
+            panic!("benchmark fixture");
+        };
+        let mut first = crate::comparison_table::test_table();
+        first.provenance = Some(BenchmarkComparisonProvenance {
+            baseline_repository: "upstream/widgets".into(),
+            baseline_committed_at: Some("2026-10-29".into()),
+            selection: "nearest baseline before fork-point".into(),
+            comparison_repository: "acme/widgets".into(),
+            candidate_owner: "contributor".into(),
+        });
+        first.candidate.commit = Some("b".repeat(40));
+        first.headline = "Execution + commit: -8.00% ↓ faster (provisional; set [reporting].noise_cv_pct to calibrate confidence)".into();
+        let mut second = first.clone();
+        second.candidate.reference = "second-candidate".into();
+        detail.comparison =
+            Some(BenchmarkComparisonSnapshot::Tables { tables: vec![first, second] });
+        reporter.jobs = Arc::new(RecordingStore::with_report(snapshot));
+        let run_path = tmp
+            .path()
+            .join("archive/job/run.json");
+        std::fs::create_dir_all(run_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &run_path,
+            serde_json::json!({
+                "schema_version":1, "result_type":"run", "result_version":1, "success":true,
+                "result": {"run_id":42, "measured_entries":1000, "warmup_entries":100,
+                    "interrupted":true, "summary": {"transactions":12345, "clarity_runtime":99,
+                    "read_length":200, "write_length":100}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let outcome = sbgh_fleet::TerminalOutcome::Completed {
+            summary: serde_json::json!({"run_json_archived_path":"job/run.json"}),
+            block_validation: None,
+        };
+        for _ in 0..2 {
+            let surface = build_report_surface(
+                gh.clone(),
+                reporter.jobs.clone(),
+                reporter
+                    .artifact_store
+                    .clone(),
+                None,
+                &Default::default(),
+                &reporter.job,
+            );
+            reporter
+                .report_fleet_terminal(surface.as_ref(), &outcome, Utc::now())
+                .await
+                .unwrap();
+        }
+        let calls = gh.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|call| matches!(
+                    call,
+                    FakeCall::GetPullRequest { .. } | FakeCall::CompareCommits { .. }
+                ))
+        );
+        let comments: Vec<_> = calls
+            .iter()
+            .filter_map(|call| match call {
+                FakeCall::UpdateComment { body, .. } => Some(body),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(comments.len(), 2);
+        assert_eq!(comments[0], comments[1]);
+        assert!(comments[0].contains("100.00 s → 92.00 s"));
+        assert!(comments[0].contains("second-candidate"));
+        for expected in [
+            "Investigate locally",
+            "bench summary 42",
+            "Interrupted (partial measurements)",
+            "Measured entries",
+            "1,000 (100 warmup)",
+            "Transactions replayed",
+            "12,345",
+            "Clarity runtime",
+            "Read / write length",
+            "noise_cv_pct",
+            "↓ faster",
+            "committed 2026-10-29",
+            "https://github.com/upstream/widgets/commit/",
+            "nearest baseline before fork-point",
+            &format!(
+                "https://github.com/acme/widgets/compare/{}...{}",
+                "a".repeat(40),
+                "b".repeat(40)
+            ),
+        ] {
+            assert!(comments[0].contains(expected), "missing {expected}: {}", comments[0]);
+        }
+        let checks: Vec<_> = calls
+            .iter()
+            .filter_map(|call| match call {
+                FakeCall::UpdateCheckRun { output, .. } => output.text.as_ref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0], checks[1]);
+        assert!(checks[0].contains("100.00 s → 92.00 s"));
+        let slack = Arc::new(TimelineFakeSlack::default());
+        let client: Arc<dyn SlackClient> = slack.clone();
+        reporter.job.progress = ProgressTarget::Slack {
+            channel: "C1".into(),
+            message_ts: "REQ".into(),
+            reporting_identity: "0".repeat(64),
+            plan_message_ts: Some("PLAN".into()),
+        };
+        for _ in 0..2 {
+            let surface = build_report_surface(
+                gh.clone(),
+                reporter.jobs.clone(),
+                reporter
+                    .artifact_store
+                    .clone(),
+                Some(&client),
+                &Default::default(),
+                &reporter.job,
+            );
+            reporter
+                .report_fleet_terminal(surface.as_ref(), &outcome, Utc::now())
+                .await
+                .unwrap();
+        }
+        let messages = slack
+            .update_texts
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0], messages[1]);
+        for expected in [
+            "100.00 s → 92.00 s",
+            "Interrupted: yes (partial measurements)",
+            "Measured entries",
+            "12,345",
+            "Clarity runtime",
+            "Read / write length",
+            "noise_cv_pct",
+        ] {
+            assert!(messages[0].contains(expected), "missing {expected}: {}", messages[0]);
+        }
+        assert!(
+            messages[0]
+                .find("Interrupted:")
+                .unwrap()
+                < messages[0]
+                    .find("Measured entries")
+                    .unwrap()
+        );
+        drop(messages);
+        let mut plain = reporter
+            .jobs
+            .submission_report(
+                reporter
+                    .job
+                    .task_submission_id,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let sbgh_core::reporting::TaskReport::Benchmark(detail) = &mut plain.task else {
+            panic!("benchmark");
+        };
+        detail.comparison = Some(BenchmarkComparisonSnapshot::NotApplicable);
+        reporter.jobs = Arc::new(RecordingStore::with_report(plain));
+        let surface = build_report_surface(
+            gh,
+            reporter.jobs.clone(),
+            reporter
+                .artifact_store
+                .clone(),
+            Some(&client),
+            &Default::default(),
+            &reporter.job,
+        );
+        reporter
+            .report_fleet_terminal(surface.as_ref(), &outcome, Utc::now())
+            .await
+            .unwrap();
+        let messages = slack
+            .update_texts
+            .lock()
+            .unwrap()
+            .clone();
+        let plain = messages.last().unwrap();
+        assert!(!plain.contains("Comparison unavailable"));
+        assert!(!plain.contains("Individual run details"));
+        assert!(plain.contains("Interrupted:"));
+    }
+    /// Lookup/save failures retry before publication; a settled absence survives restart.
+    #[tokio::test]
+    async fn comparison_evaluation_retries_storage_errors_and_freezes_unavailability() {
+        let tmp = TempDir::new().unwrap();
+        let gh = Arc::new(FakeGitHub::new());
+        let mut job = job_with(ProgressTarget::PullRequest {
+            pr_number: 7,
+            comment_id: Some(12),
+            check_run_id: Some(34),
+            check_run_url: None,
+        });
+        job.workload_key = Some("wk".into());
+        let mut reporter = Reporter::new(
+            Arc::new(no_report_config(&tmp)),
+            Arc::new(RecordingStore::default()),
+            gh.clone(),
+            Arc::new(OnceCell::new()),
+            None,
+            Default::default(),
+            job,
+        );
+        let snapshot = reporter
+            .test_report_snapshot(sbgh_core::reporting::ReportLifecycleState::Completed, None)
+            .await;
+        let store = Arc::new(RecordingStore::with_report(snapshot));
+        reporter.jobs = store.clone();
+        let surface = build_report_surface(
+            gh.clone(),
+            reporter.jobs.clone(),
+            reporter
+                .artifact_store
+                .clone(),
+            None,
+            &Default::default(),
+            &reporter.job,
+        );
+        let outcome = sbgh_fleet::TerminalOutcome::Completed {
+            summary: serde_json::json!({}),
+            block_validation: None,
+        };
+        gh.set_pull_request(
+            "acme/widgets",
+            7,
+            side("acme", "widgets", "main", "base"),
+            side("contributor", "widgets", "feature", "abc123"),
+        );
+        gh.set_merge_base("acme/widgets", "main", "contributor", "feature", "base", None);
+        store
+            .fail_freeze
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            reporter
+                .report_fleet_terminal(surface.as_ref(), &outcome, Utc::now())
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .frozen
+                .lock()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !gh.calls()
+                .iter()
+                .any(|c| matches!(
+                    c,
+                    FakeCall::UpdateComment { .. } | FakeCall::UpdateCheckRun { .. }
+                ))
+        );
+        reporter
+            .report_fleet_terminal(surface.as_ref(), &outcome, Utc::now())
+            .await
+            .unwrap();
+        let frozen = store
+            .frozen
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert!(frozen.tables().is_empty());
+        assert!(
+            frozen
+                .unavailable_reason()
+                .is_some()
+        );
+        let lookups = gh
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, FakeCall::GetPullRequest { .. }))
+            .count();
+        // Reconstruct the store from the saved report, as a fresh daemon would.
+        let saved = store
+            .submission_report(
+                reporter
+                    .job
+                    .task_submission_id,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        reporter.jobs = Arc::new(RecordingStore::with_report(saved));
+        gh.set_pull_request(
+            "acme/widgets",
+            7,
+            side("acme", "widgets", "main", "base"),
+            side("contributor", "widgets", "feature", "new-head"),
+        );
+        reporter
+            .report_fleet_terminal(surface.as_ref(), &outcome, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            gh.calls()
+                .iter()
+                .filter(|c| matches!(c, FakeCall::GetPullRequest { .. }))
+                .count(),
+            lookups
+        );
+        let calls = gh.calls();
+        let comments: Vec<_> = calls
+            .iter()
+            .filter_map(|c| match c {
+                FakeCall::UpdateComment { body, .. } => Some(body),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(comments.len(), 2);
+        assert_eq!(comments[0], comments[1]);
+        assert!(comments[0].contains("Comparison unavailable"));
+    }
+    /// Permanent errors settle immediately; other failures cannot starve final publication.
+    #[tokio::test(start_paused = true)]
+    async fn comparison_provider_failures_are_bounded_and_frozen_for_replay() {
+        for compare_endpoint in [false, true] {
+            for statuses in
+                [&[404][..], &[410], &[422], &[503, 503, 503], &[429, 429, 429], &[503, 429]]
+            {
+                let tmp = TempDir::new().unwrap();
+                let gh = Arc::new(FakeGitHub::new());
+                gh.set_pull_request(
+                    "acme/widgets",
+                    7,
+                    side("acme", "widgets", "main", "base"),
+                    side("contributor", "widgets", "feature", "abc123"),
+                );
+                gh.set_merge_base("acme/widgets", "main", "contributor", "feature", "base", None);
+                if compare_endpoint {
+                    gh.fail_comparison_lookups(statuses);
+                } else {
+                    gh.fail_pull_request_lookups(statuses);
+                }
+                let mut job = job_with(ProgressTarget::PullRequest {
+                    pr_number: 7,
+                    comment_id: Some(12),
+                    check_run_id: Some(34),
+                    check_run_url: None,
+                });
+                job.workload_key = Some("wk".into());
+                let mut reporter = Reporter::new(
+                    Arc::new(no_report_config(&tmp)),
+                    Arc::new(RecordingStore::default()),
+                    gh.clone(),
+                    Arc::new(OnceCell::new()),
+                    None,
+                    Default::default(),
+                    job,
+                );
+                let snapshot = reporter
+                    .test_report_snapshot(
+                        sbgh_core::reporting::ReportLifecycleState::Completed,
+                        None,
+                    )
+                    .await;
+                let store = Arc::new(RecordingStore::with_report(snapshot));
+                reporter.jobs = store.clone();
+                let surface = build_report_surface(
+                    gh.clone(),
+                    store.clone(),
+                    reporter
+                        .artifact_store
+                        .clone(),
+                    None,
+                    &Default::default(),
+                    &reporter.job,
+                );
+                let outcome = sbgh_fleet::TerminalOutcome::Completed {
+                    summary: serde_json::json!({}),
+                    block_validation: None,
+                };
+                if statuses.len() > 1 {
+                    for _ in 0..2 {
+                        let error = reporter
+                            .report_fleet_terminal(surface.as_ref(), &outcome, Utc::now())
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            error
+                                .downcast_ref::<ComparisonLookupPending>()
+                                .is_some()
+                        );
+                        assert!(
+                            store
+                                .frozen
+                                .lock()
+                                .unwrap()
+                                .is_none()
+                        );
+                    }
+                }
+                let received_at = if statuses.len() == 3 {
+                    Utc::now() - COMPARISON_LOOKUP_BUDGET
+                } else {
+                    Utc::now()
+                };
+                reporter
+                    .report_fleet_terminal(surface.as_ref(), &outcome, received_at)
+                    .await
+                    .unwrap();
+                let frozen = store
+                    .frozen
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap();
+                let reason = frozen
+                    .unavailable_reason()
+                    .unwrap();
+                let attempts = gh
+                    .calls()
+                    .iter()
+                    .filter(|call| match call {
+                        FakeCall::GetPullRequest { .. } => !compare_endpoint,
+                        FakeCall::CompareCommits { .. } => compare_endpoint,
+                        _ => false,
+                    })
+                    .count();
+                assert_eq!(attempts, if statuses.len() == 1 { 1 } else { 3 });
+                assert!(
+                    reason.contains(if statuses.len() == 1 {
+                        "missing or no longer comparable"
+                    } else if statuses.len() == 2 {
+                        "No matching baseline"
+                    } else {
+                        "retry window"
+                    }),
+                    "{reason}"
+                );
+                let saved = store
+                    .submission_report(
+                        reporter
+                            .job
+                            .task_submission_id,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                reporter.jobs = Arc::new(RecordingStore::with_report(saved));
+                let lookup_count = gh.calls().len();
+                reporter
+                    .report_fleet_terminal(surface.as_ref(), &outcome, Utc::now())
+                    .await
+                    .unwrap();
+                let calls = gh.calls();
+                assert!(
+                    !calls[lookup_count..]
+                        .iter()
+                        .any(|call| matches!(
+                            call,
+                            FakeCall::GetPullRequest { .. } | FakeCall::CompareCommits { .. }
+                        ))
+                );
+                let comments: Vec<_> = calls
+                    .iter()
+                    .filter_map(|call| match call {
+                        FakeCall::UpdateComment { body, .. } => Some(body),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(comments.len(), 2);
+                assert_eq!(comments[0], comments[1]);
+                assert!(comments[0].contains(reason));
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|call| matches!(
+                            call,
+                            FakeCall::UpdateCheckRun {
+                                state: sbgh_github::CheckRunState::Completed(_),
+                                ..
+                            }
+                        ))
+                        .count(),
+                    2
+                );
+            }
+        }
+    }
+
+    /// Timeout returns control after one request; only an expired durable budget settles it.
+    #[tokio::test(start_paused = true)]
+    async fn comparison_lookup_timeouts_defer_until_the_durable_deadline() {
+        let started = time::Instant::now();
+        let error = comparison_lookup(std::future::pending::<GitHubResult<()>>(), Utc::now())
+            .await
+            .unwrap_err();
+        let pending = error
+            .downcast_ref::<ComparisonLookupPending>()
+            .unwrap();
+        assert!(pending.retry_at > Utc::now());
+        assert_eq!(started.elapsed(), COMPARISON_LOOKUP_TIMEOUT);
+        let result = comparison_lookup(
+            std::future::pending::<GitHubResult<()>>(),
+            Utc::now() - COMPARISON_LOOKUP_BUDGET,
+        )
+        .await
+        .unwrap();
+        std::assert_matches!(result, ComparisonLookup::Unavailable(reason) if reason.contains("retry window"));
+    }
+
+    /// Deleted source repositories settle immediately without a retry or misleading attempt count.
+    #[tokio::test(start_paused = true)]
+    async fn orphaned_pr_head_is_a_settled_comparison_outcome() {
+        let started = time::Instant::now();
+        let result = comparison_lookup(
+            async { Err::<(), _>(GitHubError::OrphanedPullRequestHead) },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        std::assert_matches!(result, ComparisonLookup::Unavailable(reason) if reason.contains("repository was deleted"));
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 }

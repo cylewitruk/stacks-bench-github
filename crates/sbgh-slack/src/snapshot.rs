@@ -110,6 +110,19 @@ pub struct RunPosition {
     pub total: u32,
 }
 
+/// Literal tabular result data; the renderer owns Slack markup and escaping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackTable {
+    /// Human-readable table title.
+    pub title: String,
+    /// Sampling context and availability explanations.
+    pub notes: Vec<String>,
+    /// Column labels.
+    pub headers: Vec<String>,
+    /// Ordered cells for each row.
+    pub rows: Vec<Vec<String>>,
+}
+
 /// Complete provider-neutral state rendered into one ordinary Slack message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlackProgressView {
@@ -127,6 +140,8 @@ pub struct SlackProgressView {
     /// Daemon-selected result/comparison lines. They are rendered as literal
     /// text, not interpreted as Slack markup.
     pub details: Vec<String>,
+    /// Literal comparison tables, rendered in monospace.
+    pub tables: Vec<SlackTable>,
     /// Trusted daemon-created HTTP(S) links.
     pub links: Vec<(String, String)>,
 }
@@ -148,6 +163,7 @@ impl SlackProgressView {
             progress: None,
             run: None,
             details: Vec::new(),
+            tables: Vec::new(),
             links: Vec::new(),
         }
     }
@@ -220,6 +236,47 @@ pub fn render_snapshot(view: &SlackProgressView) -> String {
         for line in &view.details {
             let _ = writeln!(out, "• {}", literal(line));
         }
+    }
+    for table in view.tables.iter().take(4) {
+        let _ = writeln!(out, "\n*{}*", literal(&table.title));
+        for note in table.notes.iter().take(10) {
+            let _ = writeln!(out, "{}", literal(note));
+        }
+        let rows: Vec<Vec<String>> = std::iter::once(&table.headers)
+            .chain(table.rows.iter().take(8))
+            .map(|row| {
+                row.iter()
+                    .take(4)
+                    .map(|cell| {
+                        literal_code(cell)
+                            .chars()
+                            .take(80)
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        let widths: Vec<usize> = (0..table.headers.len().min(4))
+            .map(|col| {
+                rows.iter()
+                    .filter_map(|row| row.get(col))
+                    .map(|s| s.chars().count())
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        out.push_str("\n```\n");
+        for row in rows {
+            let cells: Vec<String> = row
+                .iter()
+                .zip(&widths)
+                .map(|(cell, width)| {
+                    format!("{cell}{}", " ".repeat(width.saturating_sub(cell.chars().count())))
+                })
+                .collect();
+            let _ = writeln!(out, "{}", cells.join("  ").trim_end());
+        }
+        out.push_str("```\n");
     }
     if !view.links.is_empty() {
         out.push('\n');
@@ -721,6 +778,7 @@ mod tests {
             }),
             run: Some(RunPosition { current: 1, total: 2 }),
             details: vec!["@channel done".into()],
+            tables: Vec::new(),
             links: vec![("Profiler data".into(), "https://example.test/result".into())],
         }
     }

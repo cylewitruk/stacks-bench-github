@@ -191,7 +191,10 @@ impl InstallationTokenCache {
                 .text()
                 .await
                 .unwrap_or_default();
-            return Err(GitHubError::Api(format!("GET /app failed: {status}: {body}")));
+            return Err(GitHubError::Response {
+                status: status.as_u16(),
+                message: format!("GET /app failed: {status}: {body}"),
+            });
         }
         #[derive(Deserialize)]
         struct App {
@@ -266,9 +269,10 @@ impl InstallationTokenCache {
                 .text()
                 .await
                 .unwrap_or_default();
-            return Err(GitHubError::Api(format!(
-                "repository-scoped token mint failed: {status}: {body}"
-            )));
+            return Err(GitHubError::Response {
+                status: status.as_u16(),
+                message: format!("repository-scoped token mint failed: {status}: {body}"),
+            });
         }
         #[derive(Deserialize)]
         struct Response {
@@ -312,9 +316,10 @@ impl InstallationTokenCache {
                 .text()
                 .await
                 .unwrap_or_default();
-            return Err(GitHubError::Api(format!(
-                "installation token mint failed: {status}: {body}"
-            )));
+            return Err(GitHubError::Response {
+                status: status.as_u16(),
+                message: format!("installation token mint failed: {status}: {body}"),
+            });
         }
 
         #[derive(Deserialize)]

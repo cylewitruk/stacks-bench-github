@@ -35,7 +35,7 @@ pub struct SubmissionSummaryView {
 }
 
 /// Shared typed observation for status, watch, and results.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkSnapshotView {
     /// Resolved scope.
     pub target: WorkTargetView,

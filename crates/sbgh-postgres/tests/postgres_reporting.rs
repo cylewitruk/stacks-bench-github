@@ -397,30 +397,11 @@ async fn work_inspection_progress_is_scoped_to_latest_attempt_and_current_phase(
 async fn work_inspection_preserves_planned_repeats_and_promoted_benchmark_results() {
     let (_db, pool) = setup_pg_db().await;
     seed_install_repo(&pool).await;
-    let mut prepared = validation_submission();
-    let mut source = prepared
-        .command
-        .task
-        .first_source()
-        .unwrap()
-        .clone();
-    source.intent = JobIntent::AdhocBenchmark;
-    source.task_kind = TaskKind::Benchmark;
-    source.build_target = BuildTarget::StacksBench;
-    let effective_args =
-        vec!["--count".to_owned(), "25000".to_owned(), "--warmup".to_owned(), "5000".to_owned()];
-    prepared.command.task = TaskPlan::Benchmark(BenchmarkPlan {
-        variants: vec![BenchmarkVariant {
-            source,
-            requested_run_count: 3,
-            baseline_calibration_id: None,
-        }],
-        effective_args: effective_args.clone(),
-    });
-    prepared
-        .command
-        .provenance
-        .queued_event_detail = serde_json::json!({"effective_args":effective_args});
+    let prepared = benchmark_submission();
+    let TaskPlan::Benchmark(plan) = &prepared.command.task else {
+        panic!("benchmark fixture");
+    };
+    let effective_args = plan.effective_args.clone();
     let receipt = PostgresJobStore::new(pool.clone())
         .persist_submission(&prepared)
         .await
@@ -845,4 +826,171 @@ async fn github_report_identity_is_submission_owned_and_conflicts_fail_closed() 
             .is_err(),
         "a later projection must not replace aggregate ownership"
     );
+}
+
+/// Prepared benchmark with three clean repeats for report-store tests.
+fn benchmark_submission() -> PreparedSubmission {
+    let mut prepared = validation_submission();
+    let mut source = prepared
+        .command
+        .task
+        .first_source()
+        .unwrap()
+        .clone();
+    source.intent = JobIntent::AdhocBenchmark;
+    source.task_kind = TaskKind::Benchmark;
+    source.build_target = BuildTarget::StacksBench;
+    let effective_args =
+        vec!["--count".to_owned(), "25000".to_owned(), "--warmup".to_owned(), "5000".to_owned()];
+    prepared.command.task = TaskPlan::Benchmark(BenchmarkPlan {
+        variants: vec![BenchmarkVariant {
+            source,
+            requested_run_count: 3,
+            baseline_calibration_id: None,
+        }],
+        effective_args: effective_args.clone(),
+    });
+    prepared
+        .command
+        .provenance
+        .queued_event_detail = serde_json::json!({"effective_args":effective_args});
+    prepared
+}
+
+/// Frozen comparison numbers survive a fresh store and cannot drift on replay.
+#[tokio::test]
+async fn benchmark_comparison_report_is_write_once_and_reconstructed() {
+    use sbgh_core::benchmark_report::{
+        BenchmarkComparisonSide, BenchmarkComparisonSnapshot, BenchmarkComparisonTable,
+        BenchmarkTimingRow,
+    };
+    let (_db, pool) = setup_pg_db().await;
+    seed_install_repo(&pool).await;
+    let store = PostgresJobStore::new(pool.clone());
+    let receipt = store
+        .persist_submission(&benchmark_submission())
+        .await
+        .unwrap();
+    let original = store
+        .submission_report(receipt.submission_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let TaskReport::Benchmark(detail) = original.task else {
+        panic!("benchmark report");
+    };
+    assert!(detail.comparison.is_none());
+    let side = BenchmarkComparisonSide {
+        reference: "main".into(),
+        commit: Some("a".repeat(40)),
+        samples: 2,
+        requested: 3,
+        measured_entries: Some(1000),
+        combined_stddev_us: Some(100.0),
+    };
+    let table = BenchmarkComparisonTable {
+        baseline: side.clone(),
+        candidate: BenchmarkComparisonSide {
+            reference: "candidate".into(),
+            ..side
+        },
+        provenance: None,
+        headline: "Execution + commit: -8.00% (strong)".into(),
+        rows: vec![BenchmarkTimingRow {
+            label: "Execution + commit".into(),
+            baseline_us: Some(100_000_000.0),
+            candidate_us: Some(92_000_000.0),
+            delta_us: Some(-8_000_000.0),
+            delta_pct: Some(-8.0),
+            unavailable: None,
+        }],
+    };
+    let tables = vec![table];
+    assert_eq!(
+        store
+            .freeze_benchmark_comparisons(
+                receipt.submission_id,
+                BenchmarkComparisonSnapshot::Tables { tables: tables.clone() }
+            )
+            .await
+            .unwrap()
+            .tables(),
+        tables
+    );
+    let fresh = PostgresJobStore::new(pool);
+    let mut changed = tables.clone();
+    changed[0].baseline.reference = "moved-ref".into();
+    changed[0].rows[0].baseline_us = Some(999.0);
+    assert_eq!(
+        fresh
+            .freeze_benchmark_comparisons(
+                receipt.submission_id,
+                BenchmarkComparisonSnapshot::Tables { tables: changed }
+            )
+            .await
+            .unwrap()
+            .tables(),
+        tables
+    );
+    let snapshot = fresh
+        .submission_report(receipt.submission_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let TaskReport::Benchmark(detail) = snapshot.task else {
+        panic!("benchmark report");
+    };
+    let saved = detail.comparison.unwrap();
+    assert_eq!(saved.tables(), tables);
+    assert_eq!(
+        saved.tables()[0]
+            .candidate
+            .samples,
+        2
+    );
+}
+
+/// Unavailable and not-applicable outcomes survive a fresh store unchanged.
+#[tokio::test]
+async fn benchmark_comparison_absent_outcomes_are_write_once() {
+    use sbgh_core::benchmark_report::BenchmarkComparisonSnapshot;
+    for outcome in [
+        BenchmarkComparisonSnapshot::NotApplicable,
+        BenchmarkComparisonSnapshot::Unavailable {
+            reason: "No matching baseline".into(),
+        },
+    ] {
+        let (_db, pool) = setup_pg_db().await;
+        seed_install_repo(&pool).await;
+        let store = PostgresJobStore::new(pool.clone());
+        let receipt = store
+            .persist_submission(&benchmark_submission())
+            .await
+            .unwrap();
+        store
+            .freeze_benchmark_comparisons(receipt.submission_id, outcome.clone())
+            .await
+            .unwrap();
+        let fresh = PostgresJobStore::new(pool);
+        assert_eq!(
+            fresh
+                .freeze_benchmark_comparisons(
+                    receipt.submission_id,
+                    BenchmarkComparisonSnapshot::Unavailable { reason: "changed".into() }
+                )
+                .await
+                .unwrap(),
+            outcome
+        );
+        let TaskReport::Benchmark(detail) = fresh
+            .submission_report(receipt.submission_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .task
+        else {
+            panic!("benchmark report");
+        };
+        assert_eq!(detail.comparison, Some(outcome));
+    }
 }

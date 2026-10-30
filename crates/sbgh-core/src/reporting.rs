@@ -6,9 +6,10 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::benchmark_report::BenchmarkComparisonSnapshot;
 use crate::models::{JobSource, TaskKind};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubmissionReportView {
     pub identity: ReportIdentity,
     pub lifecycle: ReportLifecycle,
@@ -57,7 +58,7 @@ pub enum ReportLifecycleState {
     Cancelled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
 pub enum TaskReport {
     Benchmark(BenchmarkReportView),
@@ -65,10 +66,13 @@ pub enum TaskReport {
     BlockValidation(BlockValidationReportView),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchmarkReportView {
     pub requested_runs: u32,
     pub completed_runs: u32,
+    /// Frozen comparison outcome; absent until evaluated.
+    #[serde(default)]
+    pub comparison: Option<BenchmarkComparisonSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -8,6 +8,7 @@ use crate::IntoCoreResult as _;
 use crate::mapping::{Db, IntoDomain};
 use async_trait::async_trait;
 use chrono::Duration;
+use sbgh_core::benchmark_report::BenchmarkComparisonSnapshot;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -525,6 +526,27 @@ impl BaselineRow {
 
 #[async_trait]
 impl JobStore for PostgresJobStore {
+    async fn freeze_benchmark_comparisons(
+        &self,
+        submission_id: Uuid,
+        tables: BenchmarkComparisonSnapshot,
+    ) -> Result<BenchmarkComparisonSnapshot> {
+        let payload = crate::benchmark_report::encode(tables).map_err(sbgh_core::Error::Other)?;
+        let persisted: serde_json::Value = sqlx::query_scalar(
+            "INSERT INTO benchmark_comparison_report (task_submission_id, comparison_snapshot)
+             VALUES ($1, $2)
+             ON CONFLICT (task_submission_id) DO UPDATE
+             SET comparison_snapshot = benchmark_comparison_report.comparison_snapshot
+             RETURNING comparison_snapshot",
+        )
+        .bind(submission_id)
+        .bind(payload)
+        .fetch_one(&self.pool)
+        .await
+        .core()?;
+        crate::benchmark_report::decode(persisted).map_err(sbgh_core::Error::Other)
+    }
+
     async fn submission_report(
         &self,
         submission_id: Uuid,

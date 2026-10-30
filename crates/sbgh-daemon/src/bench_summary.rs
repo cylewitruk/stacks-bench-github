@@ -12,6 +12,7 @@
 //! the schema-v1 `result` envelope. Extra fields from the JSON are ignored
 //! silently by serde's default behaviour.
 
+use sbgh_core::benchmark_report::BenchmarkComparisonTable;
 use sbgh_core::db::BaselineSelection;
 use sbgh_github::encode_ref_path;
 use serde::Deserialize;
@@ -126,6 +127,7 @@ pub fn render_pr_comment(
     archive_dir: &str,
     result: Option<&RunResult>,
     comparison: Option<&BaselineComparison>,
+    tables: &[BenchmarkComparisonTable],
 ) -> String {
     let mut out = String::new();
     out.push_str(":white_check_mark: benchmark `");
@@ -134,19 +136,39 @@ pub fn render_pr_comment(
     out.push_str(head_sha);
     out.push_str("`)\n\n");
 
+    if result
+        .and_then(|r| r.run_data())
+        .and_then(|d| d.interrupted)
+        == Some(true)
+    {
+        out.push_str("**Interrupted (partial measurements)** — timings may be incomplete.\n\n");
+    }
+
     // roadmap-v7: the vs-baseline headline goes first (most visible). Absent for
     // baseline jobs and PR runs with no comparable baseline — then the absolute
     // table below stands alone, exactly as before.
-    if let Some(c) = comparison {
+    if let Some(c) = comparison.filter(|_| tables.is_empty()) {
         out.push_str(&render_comparison(c));
         out.push('\n');
     }
 
+    if !tables.is_empty() {
+        out.push_str(&crate::comparison_table::github(tables));
+        out.push('\n');
+    }
     if let Some(r) = result {
         let table = metric_table(r);
         if !table.is_empty() {
+            if !tables.is_empty() {
+                out.push_str(
+                    "<details><summary>Individual run details (not aggregate means)</summary>\n\n",
+                );
+            }
             out.push_str(&table);
             out.push('\n');
+            if !tables.is_empty() {
+                out.push_str("</details>\n\n");
+            }
         }
     } else {
         out.push_str(
@@ -175,7 +197,9 @@ pub fn render_pr_comment(
 /// the combined Execution+Commit budget, the confidence, the linked baseline
 /// commit, how it was chosen, and a cross-fork-safe diff link.
 fn render_comparison(c: &BaselineComparison) -> String {
-    let cmp = &c.comparison;
+    let Some(cmp) = &c.comparison else {
+        return "Baseline selected; headline comparison unavailable.\n".into();
+    };
     let pr_secs = cmp.pr_combined_us as f64 / 1_000_000.0;
 
     let (arrow, dir) = if cmp.delta_pct > 0.05 {
@@ -253,7 +277,7 @@ pub fn metric_table(r: &RunResult) -> String {
 /// renderer (GitHub table + Slack list). Skips any row whose source field is
 /// `None`; an all-`None` result yields an empty `Vec` (caller renders a
 /// fallback).
-fn metric_rows(r: &RunResult) -> Vec<(String, String)> {
+pub fn metric_rows(r: &RunResult) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = Vec::new();
 
     let data = r.run_data();
@@ -261,12 +285,16 @@ fn metric_rows(r: &RunResult) -> Vec<(String, String)> {
         return rows;
     }
 
+    if data.and_then(|d| d.interrupted) == Some(true) {
+        rows.push(("Interrupted".to_string(), "**yes** (partial measurements)".to_string()));
+    }
+
     if let Some(m) = data.and_then(|d| d.measured_blocks) {
         let warmup = data
             .and_then(|d| d.warmup_blocks)
             .unwrap_or(0);
         rows.push((
-            "Blocks measured".to_string(),
+            "Measured entries".to_string(),
             format!("{} ({} warmup)", thousands(m), thousands(warmup)),
         ));
     }
@@ -282,7 +310,7 @@ fn metric_rows(r: &RunResult) -> Vec<(String, String)> {
             rows.push(("Transactions replayed".to_string(), thousands(tx)));
         }
 
-        // Per-block averages — only meaningful if we have a divisor.
+        // Per-entry averages — only meaningful if we have a divisor.
         let divisor = data
             .and_then(|d| d.measured_blocks)
             .filter(|m| *m > 0);
@@ -308,10 +336,6 @@ fn metric_rows(r: &RunResult) -> Vec<(String, String)> {
         } else if let Some(write) = s.write_length {
             rows.push(("Write length".to_string(), human_bytes(write)));
         }
-    }
-
-    if data.and_then(|d| d.interrupted) == Some(true) {
-        rows.push(("Interrupted".to_string(), "**yes** (partial measurements)".to_string()));
     }
 
     rows
@@ -545,8 +569,14 @@ mod tests {
             }),
             ..Default::default()
         };
-        let md =
-            render_pr_comment("job-1", "abc123", "/var/lib/sbgh/results/job-1", Some(&r), None);
+        let md = render_pr_comment(
+            "job-1",
+            "abc123",
+            "/var/lib/sbgh/results/job-1",
+            Some(&r),
+            None,
+            &[],
+        );
 
         assert!(md.contains("benchmark `job-1`"));
         assert!(md.contains("(commit `abc123`)"));
@@ -565,7 +595,7 @@ mod tests {
 
     #[test]
     fn render_falls_back_when_no_run_json() {
-        let md = render_pr_comment("job-x", "deadbeef", "/some/path", None, None);
+        let md = render_pr_comment("job-x", "deadbeef", "/some/path", None, None, &[]);
         assert!(md.contains("benchmark `job-x`"));
         assert!(md.contains("(commit `deadbeef`)"));
         assert!(md.contains("run.json missing"));
@@ -578,7 +608,7 @@ mod tests {
         // RunResult with everything None — table should be empty,
         // fallback message kicks in.
         let r = RunResult::default();
-        let md = render_pr_comment("j", "h", "/p", Some(&r), None);
+        let md = render_pr_comment("j", "h", "/p", Some(&r), None, &[]);
         // No "| Metric | Value |" but also no "missing" message
         // (we DID parse, the result is just empty).
         assert!(!md.contains("| Metric"));
@@ -595,7 +625,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let md = render_pr_comment("j", "h", "/p", Some(&r), None);
+        let md = render_pr_comment("j", "h", "/p", Some(&r), None, &[]);
         assert!(md.contains("Interrupted"));
         assert!(md.contains("partial measurements"));
     }
@@ -606,13 +636,14 @@ mod tests {
 
     fn sample_comparison() -> BaselineComparison {
         BaselineComparison {
-            comparison: Comparison {
+            comparison: Some(Comparison {
                 base_combined_us: 1_000_000,
                 pr_combined_us: 1_018_000,
                 delta_pct: 1.8,
                 sigma: Some(3.44),
                 verdict: Verdict::Strong,
-            },
+            }),
+            table: crate::comparison_table::test_table(),
             baseline_repo: "stacks-network/stacks-core".into(),
             baseline_commit: "abc1234def567".into(),
             baseline_ref: "develop".into(),
@@ -627,7 +658,7 @@ mod tests {
     #[test]
     fn render_includes_vs_baseline_headline() {
         let c = sample_comparison();
-        let md = render_pr_comment("j", "h", "/p", None, Some(&c));
+        let md = render_pr_comment("j", "h", "/p", None, Some(&c), &[]);
         // Headline: combined metric, signed delta, sigma + verdict.
         assert!(md.contains("**Execution+Commit** 1.0s"), "{md}");
         assert!(md.contains("1.8% slower"), "{md}");
@@ -649,16 +680,22 @@ mod tests {
 
     #[test]
     fn render_no_comparison_has_no_headline() {
-        let md = render_pr_comment("j", "h", "/p", None, None);
+        let md = render_pr_comment("j", "h", "/p", None, None, &[]);
         assert!(!md.contains("Execution+Commit"), "no baseline → no vs-baseline headline");
     }
 
     #[test]
     fn render_provisional_when_no_sigma() {
         let mut c = sample_comparison();
-        c.comparison.sigma = None;
-        c.comparison.verdict = Verdict::Provisional;
-        let md = render_pr_comment("j", "h", "/p", None, Some(&c));
+        c.comparison
+            .as_mut()
+            .unwrap()
+            .sigma = None;
+        c.comparison
+            .as_mut()
+            .unwrap()
+            .verdict = Verdict::Provisional;
+        let md = render_pr_comment("j", "h", "/p", None, Some(&c), &[]);
         assert!(md.contains("confidence provisional"), "{md}");
         assert!(!md.contains('σ'), "no sigma figure when provisional: {md}");
     }
@@ -669,7 +706,7 @@ mod tests {
         // Phase-3): `/` preserved, space → %20, `#` → %23.
         let mut c = sample_comparison();
         c.head_ref = "feat/a b#c".into();
-        let md = render_pr_comment("j", "h", "/p", None, Some(&c));
+        let md = render_pr_comment("j", "h", "/p", None, Some(&c), &[]);
         assert!(md.contains("...cylewitruk:feat/a%20b%23c"), "{md}");
     }
 

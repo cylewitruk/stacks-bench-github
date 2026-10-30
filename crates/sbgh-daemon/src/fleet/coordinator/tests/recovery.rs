@@ -10,12 +10,12 @@ use sbgh_core::db::fleet::{
 use sbgh_core::models::JobResult;
 use sbgh_fleet::{
     BenchmarkPayload, ReliableEventEnvelope, ReliableEventPayload, TaskPayload, TerminalOutcome,
-    WorkerCapability, payload_digest,
+    WorkOffer, WorkerCapability, payload_digest,
 };
-use sbgh_github::api::{CheckRunConclusion, CheckRunState};
+use sbgh_github::api::{CheckRunConclusion, CheckRunState, PullRequestSide, RepoRef};
 use sbgh_github::test_support::{FakeCall, FakeGitHub};
 use sbgh_postgres::PostgresFleetStore;
-use sbgh_postgres::db::setup_pg_db;
+use sbgh_postgres::db::{Pool, setup_pg_db};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -308,4 +308,217 @@ async fn terminal_recovery(lose_projection_ack: bool, conclusion: CheckRunConclu
             .await
             .unwrap();
     assert_eq!(attempt_count, 1, "projection replay must not create another execution");
+}
+
+/// Create accepted terminal facts without publishing them.
+async fn completed_benchmark(pool: &Pool, fleet: &PostgresFleetStore) -> WorkOffer {
+    let worker = Uuid::new_v4();
+    fleet
+        .seed_worker(&WorkerRegistration {
+            worker_id: worker,
+            display_name: "comparison-retry".into(),
+            allowed_capabilities: vec![WorkerCapability::Benchmark],
+            measurement_profile: Some("test-profile".into()),
+            enabled: true,
+            draining: false,
+        })
+        .await
+        .unwrap();
+    let offer = seed_active_attempt(
+        pool,
+        fleet,
+        worker,
+        TaskPayload::Benchmark(BenchmarkPayload {
+            effective_args: Vec::new(),
+            workload_key: None,
+            sqlite_seed_key: None,
+            shared_baseline_calibration: false,
+            baseline_calibration_id: None,
+            run_index: 0,
+            requested_run_count: 1,
+        }),
+    )
+    .await;
+    let (outcome, write, _) = terminal_fixture(offer.job_id, CheckRunConclusion::Success);
+    let payload = ReliableEventPayload::Terminal {
+        outcome_digest: payload_digest(&outcome).unwrap(),
+    };
+    let event = ReliableEventEnvelope {
+        identity: offer.identity.clone(),
+        trace_id: offer.trace_id,
+        reliable_seq: 1,
+        payload_digest: payload_digest(&payload).unwrap(),
+        payload,
+        worker_timestamp_ms: 0, // The worker clock must not define the lookup budget.
+    };
+    fleet
+        .ingest_reliable_event(worker, &event)
+        .await
+        .unwrap();
+    fleet
+        .accept_terminal(
+            worker,
+            &offer.identity,
+            &FleetTerminalSubmission {
+                reliable_seq: 1,
+                payload_digest: &event.payload_digest,
+                outcome: &outcome,
+                artifacts: &[],
+                write: &write,
+            },
+        )
+        .await
+        .unwrap();
+    offer
+}
+
+#[tokio::test]
+async fn comparison_retry_yields_to_other_events_and_recovers_after_restart() {
+    comparison_retry_window(false).await;
+}
+
+#[tokio::test]
+async fn comparison_retry_deadline_survives_restart_and_settles_after_expiry() {
+    comparison_retry_window(true).await;
+}
+
+/// Exercise scheduling, fairness and the receipt-time budget through the real coordinator/store.
+async fn comparison_retry_window(expire: bool) {
+    let (_db, pool) = setup_pg_db().await;
+    let directory = TempDir::new().unwrap();
+    let fleet = PostgresFleetStore::new(pool.clone());
+    let first = completed_benchmark(&pool, &fleet).await;
+    let second = completed_benchmark(&pool, &fleet).await;
+    sqlx::query("UPDATE job SET workload_key = 'wk' WHERE id = $1")
+        .bind(first.job_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO github_user (id, login, user_type) VALUES (42, 'author', 'user')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let pr_id: i64 = sqlx::query_scalar(
+        "INSERT INTO github_pull_request
+        (target_github_repo_id, source_github_repo_id, pr_number, title, author_github_user_id)
+        VALUES (10, 10, 1, 'comparison', 42) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO github_pull_request_job (job_id, github_pull_request_id) VALUES ($1, $2)",
+    )
+    .bind(first.job_id)
+    .bind(pr_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let gh = Arc::new(FakeGitHub::new());
+    let side = PullRequestSide {
+        repo: RepoRef {
+            id: 10,
+            owner: "test".into(),
+            name: "repo".into(),
+        },
+        sha: "1".repeat(40),
+        branch: "main".into(),
+    };
+    gh.set_pull_request("test/repo", 1, side.clone(), side);
+    gh.fail_pull_request_lookups(&[503]);
+    let events = fleet
+        .unprojected_events(10)
+        .await
+        .unwrap();
+    let received_at = events
+        .iter()
+        .find(|e| e.job_id == first.job_id)
+        .unwrap()
+        .received_at;
+    assert!(received_at.timestamp() > 0);
+    let original = coordinator(&pool, &directory, gh.clone());
+    original
+        .project_events()
+        .await
+        .unwrap();
+    // A transient lookup does not freeze absence or block the other terminal in the same batch.
+    let states: (bool, bool) = sqlx::query_as(
+        "SELECT projected_at IS NULL, projection_retry_after > NOW()
+        FROM worker_attempt_event WHERE attempt_id = $1",
+    )
+    .bind(first.identity.attempt_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(states, (true, true));
+    let second_projected: bool = sqlx::query_scalar(
+        "SELECT projected_at IS NOT NULL
+        FROM worker_attempt_event WHERE attempt_id = $1",
+    )
+    .bind(second.identity.attempt_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(second_projected);
+    let snapshots: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM benchmark_comparison_report
+        WHERE task_submission_id = (SELECT task_submission_id FROM job WHERE id = $1)",
+    )
+    .bind(first.job_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(snapshots, 0);
+    drop(original);
+    let restarted = coordinator(&pool, &directory, gh.clone());
+    let calls = gh.calls().len();
+    restarted
+        .project_events()
+        .await
+        .unwrap();
+    assert_eq!(gh.calls().len(), calls, "restart must preserve the durable retry delay");
+    // Move only the due time for recovery, or age the original receipt to simulate budget expiry.
+    sqlx::query(
+        "UPDATE worker_attempt_event SET projection_retry_after = NOW() - INTERVAL '1 second',
+        received_at = CASE WHEN $2 THEN NOW() - INTERVAL '21 minutes' ELSE received_at END
+        WHERE attempt_id = $1",
+    )
+    .bind(first.identity.attempt_id)
+    .bind(expire)
+    .execute(&pool)
+    .await
+    .unwrap();
+    if expire {
+        gh.fail_pull_request_lookups(&[429]);
+    }
+    let due = fleet
+        .unprojected_events(10)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    if !expire {
+        assert_eq!(due[0].received_at, received_at);
+    }
+    drop(restarted);
+    coordinator(&pool, &directory, gh.clone())
+        .project_events()
+        .await
+        .unwrap();
+    assert!(
+        fleet
+            .unprojected_events(10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let reason: String = sqlx::query_scalar(
+        "SELECT comparison_snapshot->'report'->>'reason'
+        FROM benchmark_comparison_report WHERE task_submission_id =
+        (SELECT task_submission_id FROM job WHERE id = $1)",
+    )
+    .bind(first.job_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(reason.contains(if expire { "retry window" } else { "No merge base" }), "{reason}");
 }

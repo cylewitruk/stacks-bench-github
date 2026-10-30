@@ -24,6 +24,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sbgh_core::bench_args::normalize_stored_value;
+use sbgh_core::benchmark_report::BenchmarkComparisonSnapshot;
 use sbgh_core::db::{
     BaselineSelection, BenchmarkRunMetric, JobCompletion, JobFailure, JobStore, PullRequestStore,
     RepoStore,
@@ -233,6 +234,13 @@ pub trait RunnableJobStore: Send + Sync + 'static {
         let _ = task_submission_id;
         Ok(Vec::new())
     }
+
+    /// Freeze a terminal comparison evaluation, including absence; retries return the original.
+    async fn freeze_benchmark_comparisons(
+        &self,
+        submission_id: Uuid,
+        snapshot: BenchmarkComparisonSnapshot,
+    ) -> anyhow::Result<BenchmarkComparisonSnapshot>;
 
     /// Canonical durable snapshot consumed by live terminal renderers.
     async fn submission_report(
@@ -474,6 +482,17 @@ impl RunnableJobStore for JobSource {
         Ok(self
             .jobs
             .lookup_submission_specs(task_submission_id)
+            .await?)
+    }
+
+    async fn freeze_benchmark_comparisons(
+        &self,
+        submission_id: Uuid,
+        tables: BenchmarkComparisonSnapshot,
+    ) -> anyhow::Result<BenchmarkComparisonSnapshot> {
+        Ok(self
+            .jobs
+            .freeze_benchmark_comparisons(submission_id, tables)
             .await?)
     }
 

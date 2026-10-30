@@ -20,7 +20,7 @@ pub async fn seed_active_attempt(
     worker: Uuid,
     payload: TaskPayload,
 ) -> WorkOffer {
-    sqlx::query("INSERT INTO allowed_installer (github_account_id, account_login, account_type) VALUES (100, 'test', 'organization')")
+    sqlx::query("INSERT INTO allowed_installer (github_account_id, account_login, account_type) VALUES (100, 'test', 'organization') ON CONFLICT DO NOTHING")
         .execute(pool).await.unwrap();
     let installations = PostgresInstallationStore::new(pool.clone());
     installations
@@ -32,7 +32,7 @@ pub async fn seed_active_attempt(
         })
         .await
         .unwrap();
-    sqlx::query("INSERT INTO github_repo (id, owner, name) VALUES (10, 'test', 'repo')")
+    sqlx::query("INSERT INTO github_repo (id, owner, name) VALUES (10, 'test', 'repo') ON CONFLICT DO NOTHING")
         .execute(pool)
         .await
         .unwrap();

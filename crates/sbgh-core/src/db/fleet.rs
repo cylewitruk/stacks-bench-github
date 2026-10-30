@@ -163,6 +163,8 @@ pub enum EventIngest {
 
 #[derive(Debug, Clone)]
 pub struct StoredAttemptEvent {
+    /// Database receipt time, independent of the worker clock and projection retries.
+    pub received_at: DateTime<Utc>,
     pub attempt_id: Uuid,
     pub job_id: Uuid,
     pub reliable_seq: u64,
@@ -448,6 +450,14 @@ pub trait FleetStore: SchedulerStore + ProtocolPolicyStore + Send + Sync + 'stat
     /// Recheck that a previously fetched mutation still belongs to an attempt
     /// allowed to affect external reporting.
     async fn attempt_projection_is_authoritative(&self, attempt_id: Uuid) -> Result<bool>;
+
+    /// Leave an event pending without selecting it again before the retry time.
+    async fn defer_event_projection(
+        &self,
+        attempt_id: Uuid,
+        reliable_seq: u64,
+        retry_at: DateTime<Utc>,
+    ) -> Result<()>;
 
     async fn mark_event_projected(&self, attempt_id: Uuid, reliable_seq: u64) -> Result<bool>;
 

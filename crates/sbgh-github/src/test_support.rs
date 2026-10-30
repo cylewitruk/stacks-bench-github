@@ -5,7 +5,7 @@
 //! / daemon tried to do, and lets tests pre-program responses (e.g. fixed
 //! PR head SHAs).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -126,6 +126,9 @@ struct FakeState {
     /// Force `create_check_run` / `create_pr_comment` to error — for testing
     /// the non-fatal reporting policy. The call is still recorded.
     fail_create_check_run: bool,
+    /// Status codes to return from upcoming optional comparison lookups.
+    pr_lookup_failures: VecDeque<u16>,
+    compare_lookup_failures: VecDeque<u16>,
     fail_create_comment: bool,
     fail_update_check_run: bool,
     fail_update_comment: bool,
@@ -144,6 +147,24 @@ impl FakeGitHub {
                 ..Default::default()
             })),
         }
+    }
+
+    /// Fail upcoming PR lookups with these HTTP statuses before normal responses.
+    pub fn fail_pull_request_lookups(&self, statuses: &[u16]) {
+        self.inner
+            .lock()
+            .unwrap()
+            .pr_lookup_failures
+            .extend(statuses.iter().copied());
+    }
+
+    /// Fail upcoming comparison lookups with these HTTP statuses.
+    pub fn fail_comparison_lookups(&self, statuses: &[u16]) {
+        self.inner
+            .lock()
+            .unwrap()
+            .compare_lookup_failures
+            .extend(statuses.iter().copied());
     }
 
     /// Make `create_check_run` error (the call is still recorded) — exercises
@@ -524,6 +545,15 @@ impl GitHubApi for FakeGitHub {
                 repository: repository.into(),
                 pr_number,
             });
+        if let Some(status) = s
+            .pr_lookup_failures
+            .pop_front()
+        {
+            return Err(crate::GitHubError::Response {
+                status,
+                message: "injected lookup failure".into(),
+            });
+        }
         s.prs
             .get(&(repository.into(), pr_number))
             .cloned()
@@ -576,6 +606,15 @@ impl GitHubApi for FakeGitHub {
                 head_owner: head_owner.into(),
                 head_ref: head_ref.into(),
             });
+        if let Some(status) = s
+            .compare_lookup_failures
+            .pop_front()
+        {
+            return Err(crate::GitHubError::Response {
+                status,
+                message: "injected comparison failure".into(),
+            });
+        }
         // A miss models "no common ancestor" / 404 → Ok(None) (not an error),
         // mirroring the real client's degrade.
         Ok(s.merge_bases
