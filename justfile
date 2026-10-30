@@ -93,6 +93,7 @@ lint *args:
 
     python3 scripts/check-docs.py
     python3 scripts/check-task-submission-names.py
+    python3 scripts/test-task-submission-names.py
     python3 scripts/check-reporting-boundaries.py
     python3 scripts/check-task-aware-intake.py
     python3 scripts/check-protobuf-boundary.py

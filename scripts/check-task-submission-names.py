@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -66,9 +67,23 @@ def allowed(path: Path, line: str) -> bool:
     return any(pattern.search(line) for pattern in ALLOWED_LINES.get(path, ()))
 
 
+def source_files(root: Path):
+    """Walk this checkout only, pruning nested repositories and Git worktrees."""
+    for directory, children, files in os.walk(root):
+        parent = Path(directory)
+        children[:] = sorted(
+            child for child in children
+            if child != ".git"
+            and not (parent / child / ".git").exists()
+            and not excluded((parent / child).relative_to(ROOT))
+        )
+        for name in sorted(files):
+            yield parent / name
+
+
 def main() -> int:
     errors: list[str] = []
-    for absolute in sorted(ROOT.rglob("*")):
+    for absolute in source_files(ROOT):
         if not absolute.is_file() or absolute.suffix not in TEXT_SUFFIXES:
             continue
         relative = absolute.relative_to(ROOT)
@@ -94,7 +109,9 @@ def main() -> int:
         r"|\b(?:NewJob|JobCreationRequest)\s*\{"
         r"|\bNewBenchmarkSpec\s*::"
     )
-    for absolute in sorted((ROOT / "crates/sbgh-daemon/src").rglob("*.rs")):
+    for absolute in source_files(ROOT / "crates/sbgh-daemon/src"):
+        if absolute.suffix != ".rs":
+            continue
         relative = absolute.relative_to(ROOT)
         production = absolute.read_text().split("#[cfg(test)]", maxsplit=1)[0]
         if bypass.search(production):
