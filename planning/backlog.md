@@ -194,6 +194,112 @@ parallel variants, automatic ref discovery, or cross-worker comparison-group
 recovery. Slack benchmark intake remains natural-language/LLM-only; typed
 HTTP/CLI and exact GitHub triggers remain provider-free.
 
+### 0088 — Benchmark Comparison Values and Timing Breakdown
+
+- **id:** `0088-benchmark-comparison-values`
+- **status:** `backlog`
+- **priority:** `medium`
+- **depends_on:** `0066-task-aware-reporting`
+- **relates_to:** `0028-results-summary-restructure`,
+  `0039-multi-variant-benchmark-comparisons`
+- **source:** user-requested benchmark reporting improvements (2026-10-30)
+
+**Problem:** Comparison reports emphasize percentage change without consistently
+showing baseline and candidate values together. Existing persisted setup,
+execution and commit timings can explain where a change occurred, but comparison
+aggregation primarily exposes execution + commit.
+
+**Scope:** Extend the existing comparison tables with baseline → candidate
+values, absolute differences and percentage changes. Keep execution + commit as
+the headline; show setup, execution and commit separately, with totals and
+clearly labeled per-measured-entry averages where meaningful. Cover PR baseline
+comparisons and multi-variant submissions through shared comparison data and
+consistent GitHub/Slack rendering. Reuse formatting from `0028` when available;
+its wider layout redesign and `0039` host qualification are not prerequisites.
+
+**Acceptance:**
+
+- Both providers show baseline/candidate refs and commits, units, values and
+  signed deltas for comparable timings; a fixture such as 100 s → 92 s renders
+  −8 s and −8%, with the same result in the report API.
+- Repeated runs compare like-for-like aggregates on both sides and expose
+  completed/requested clean repetitions and variability. Per-entry averages
+  identify their denominator and do not conflate entries with blocks or
+  independent repetitions.
+- Missing/partial metrics, zero baselines and incompatible workloads remain
+  explicit; unavailable values never become zero or a misleading percentage.
+  Existing comparability and confidence checks remain intact; component timing
+  deltas do not inherit an unsupported confidence claim from the headline.
+- Aggregation and provider-rendering tests cover single and multiple candidates,
+  repeated runs, missing data and unit/sign consistency. Reports remain bounded
+  and reconstruct consistently from durable state after daemon restart.
+
+**Deferred / non-goals:** New resource instrumentation belongs to `0089`.
+No portal, per-block/per-transaction drilldown (`0029`), automatic reruns, or
+change to benchmark scheduling or baseline selection.
+
+### 0089 — Replay-Scoped Resource Metrics and Comparisons
+
+- **id:** `0089-replay-resource-metrics`
+- **status:** `backlog`
+- **priority:** `medium`
+- **depends_on:** `0088-benchmark-comparison-values`,
+  `0062-sandboxed-worker-execution`
+- **relates_to:** `0038-isolated-benchmark-repetitions`,
+  `0050-stacks-bench-schema-v1-native`
+- **source:** user-requested benchmark resource measurement (2026-10-30)
+
+**Problem:** Timing alone cannot explain changes in CPU consumption, resident
+memory or page faults. Whole-process measurements also include indexing,
+warmup, profiler bookkeeping and batched metric persistence; external polling
+cannot reliably attribute these costs to actual measured replay.
+
+**Scope:** Coordinate an upstream `stacks-bench` measurement contract with SBGH
+ingestion, persistence and reporting. Start with user/system CPU time,
+minor/major page faults and voluntary/involuntary context-switch counter deltas
+at measured replay phase boundaries. Sample process RSS inside the guest during
+measured replay, retaining a bounded series or summary. Carry version, units,
+scope, sampling policy, profiler configuration and run/attempt provenance into
+artifacts and durable comparisons. Upstream boundary instrumentation is an
+external implementation prerequisite; native-envelope cleanup in `0050` is not.
+
+Measure execution/commit scopes directly, excluding warmup and out-of-scope
+metric flushes; do not infer precise boundaries from best-effort progress logs.
+Choose process versus thread accounting explicitly, including any replay worker
+threads. Evaluate a minimal-instrumentation measurement mode alongside detailed
+diagnostic profiling. Verify actual upstream behavior: pruning spans before
+persistence is not equivalent to disabling their collection.
+
+**Acceptance:**
+
+- Controlled upstream tests place CPU/fault activity inside and outside measured
+  scopes and verify inclusion/exclusion, warmup handling and multithreaded scope.
+  Instrumentation overhead is measured on representative replay workloads;
+  record the chosen sampling policy and acceptance budget before default rollout.
+- RSS is labeled as process footprint during measured replay, including retained
+  profiler memory; sampled peaks disclose missed-spike limitations. Neither RSS
+  differences nor lifetime high-water-mark differences are presented as replay
+  allocations or an exact interval peak. CPU time is primary; any utilization
+  percentage states its wall-time and CPU-capacity denominator.
+- Direct flush costs are excluded where boundaries permit, while in-replay
+  profiler work, retained allocations, cache effects and delayed writeback remain
+  documented limitations. No estimated overhead subtraction claims isolation.
+- Versioned optional metrics survive guest artifact collection, accepted-attempt
+  promotion, Postgres persistence and report reconstruction. Older producers,
+  unsupported counters and invalid/incomplete telemetry are explicitly
+  unavailable, never fabricated zero values or successful complete samples.
+- GitHub, Slack and the report API show baseline → candidate values and deltas
+  only for compatible workload, environment, measurement scope and profiler
+  configuration. Preserve repetition identity and variability; do not reuse
+  timing noise thresholds as confidence for unrelated resource metrics.
+- Production-store and provider tests plus a bounded real-VM comparison verify
+  the collection-to-report path and retain the executed revisions and settings.
+
+**Deferred / non-goals:** Hardware PMU counters (cycles, instructions,
+cache/branch misses) require separate guest capability and comparability
+qualification. No exact separation of shared-process memory ownership, promise
+of profiler-free replay, continuous host monitoring, or resource-aware scheduling.
+
 *`0004-worker-fleet`, load-bearing event item
 `0017-generic-phase-events`, and `0019-block-validation-recipe` shipped in v25
 (2026-07) → [fleet](archive/completed/0004-worker-fleet.md),
